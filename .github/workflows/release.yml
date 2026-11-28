@@ -32,6 +32,12 @@ jobs:
           w=$(awk '$1 == "github.com/wailsapp/wails/v2" {print $2}' app/go.mod)
           go install "github.com/wailsapp/wails/v2/cmd/wails@$w"
 
+      # AmneziaWG programs for the routers (tools/awgbuild: a pinned source, sums checked against lib/awg.sha256).
+      # bundle embeds them in the exe; without this step the exe would come out without AWG
+      - name: AmneziaWG programs
+        shell: bash
+        run: sh tools/awgbuild/build.sh
+
       - name: Build
         working-directory: app
         run: wails build -clean -trimpath
@@ -40,9 +46,9 @@ jobs:
         shell: bash
         run: |
           mkdir out
-          cp app/build/bin/switchback.exe docs/guide.html out/
+          cp app/build/bin/switchback.exe docs/guide.html app/installer/awg/switchback-awg-*.tar.gz out/
           cd out
-          sha256sum switchback.exe guide.html > SHA256.txt
+          sha256sum switchback.exe guide.html switchback-awg-*.tar.gz > SHA256.txt
           cat SHA256.txt
 
       - name: Publish
@@ -57,7 +63,14 @@ jobs:
             echo "Программа собрана автоматически из кода этого репозитория. Она не подписана платным сертификатом,"
             echo "поэтому Windows может предупредить о «неизвестном издателе»."
             echo
+            echo "\`switchback-awg-*.tar.gz\` — программы AmneziaWG для роутера (mipsle, mips, arm, arm64), только для ручной установки: программа для Windows кладёт их на роутер сама."
+            echo
             echo "Контрольные суммы файлов — в \`SHA256.txt\`."
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" out/switchback.exe out/guide.html out/SHA256.txt \
-            --title "switchback $v" --notes-file notes.md
+          # a release of this tag already there (the tag moved to a fixed commit): its files are replaced
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "switchback $v" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --title "switchback $v" --notes-file notes.md
+          fi
