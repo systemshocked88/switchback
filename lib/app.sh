@@ -18,6 +18,8 @@ self_install() {
      cp "$SB_SRC"/lib/*.sh "$a.new/lib/" && cp "$SB_SRC"/platforms/*.sh "$a.new/platforms/" &&
      cp "$SB_SRC"/lists/* "$a.new/lists/" &&
      { [ ! -d "$SB_SRC/panel" ] || { mkdir -p "$a.new/panel" && cp "$SB_SRC"/panel/* "$a.new/panel/"; }; } &&
+     { [ ! -f "$SB_SRC/scripts/awg-check.sh" ] ||   # AmneziaWG: the bot's check of AWG configs (lib/bot.sh awg_run)
+       { mkdir -p "$a.new/scripts" && cp "$SB_SRC"/scripts/awg.sh "$SB_SRC"/scripts/awg-check.sh "$a.new/scripts/"; }; } &&
      echo "$VERSION" > "$a.new/VERSION"; then
     # lists the program downloaded later than this version's own ones stay (a higher lists/VERSION)
     lo=$(cat "$a/lists/VERSION" 2>/dev/null | tr -dc 0-9); ln=$(cat "$a.new/lists/VERSION" 2>/dev/null | tr -dc 0-9)
@@ -371,6 +373,7 @@ do_update() {
   : > "$RUN_JOURNAL"
   trap on_interrupt INT TERM
   self_install || fail "не удалось сохранить новую копию switchback"
+  awg_bins
   refresh_scripts
   pf_keep_files
   trap - INT TERM

@@ -76,6 +76,8 @@ do_status() {
     sub "VLESS через Xray"
     vless_status
   fi
+  sub "AmneziaWG"       # always: without the programs it says why AWG is off
+  awg_status
   if [ -n "$CRON1" ] && [ -x "$CRON1/claude-nodes" ]; then
     sub "Claude: быстрый узел и запрет QUIC"
     ok "автосмена узлов стоит, проверка каждую минуту"

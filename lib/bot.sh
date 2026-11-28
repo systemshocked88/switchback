@@ -27,7 +27,7 @@ bot_menu() {
 }
 
 bot_script() {
-script_subst <<'EOF' | sed "s|__NFQ__|$NFQ|g"
+{ cat <<'EOF'
 #!/bin/sh
 # Telegram bot commands (switchback). Cron starts it every minute: one look for new messages, answers to
 # the owner's chat only, exit. Commands: /status /check /report /sites /help
@@ -41,14 +41,11 @@ umask 077                                          # its files may hold a VLESS 
 mkdir -p "$S"
 TOKEN=""; . "$BOT"
 [ -n "$TOKEN" ] || exit 0                          # only ntfy, no bot: nothing to answer
-# one run at a time (a /report takes up to a minute); a lock left by a reboot is cleared after 10 min
-if ! mkdir "$S/lock" 2>/dev/null; then
-  t=$(cat "$S/lock/t" 2>/dev/null || echo 0)
-  [ $(( $(date +%s) - t )) -gt 600 ] || exit 0
-  rm -rf "$S/lock"; mkdir "$S/lock" || exit 0
-fi
-date +%s > "$S/lock/t"
-trap 'rm -rf "$S/lock"' EXIT
+EOF
+once_func
+cat <<'EOF'
+# one run at a time (a /report takes up to a minute; once: a dead run's lock is taken at once)
+once "$S/lock" || exit 0
 API="https://api.telegram.org/bot$TOKEN"
 [ -f "$S/log" ] && [ "$(wc -l < "$S/log")" -gt 300 ] && tail -n 200 "$S/log" > "$S/log.tmp" && mv "$S/log.tmp" "$S/log"
 log() { echo "$(date '+%F %T') $*" >> "$S/log"; }
@@ -100,7 +97,7 @@ help_text() {
     "/ai или «Claude» — каким путём идут Claude и ChatGPT; кнопки «Claude через VPN», «Следующий путь», «Авто»"     "/node — узлы Claude и их скорость; /node best или /node 5.175.161.3 — закрепить Claude (для API: /node api best)" \
     "/site add example.com vpn — пустить сайт через туннель (или zapret); /site del example.com — убрать" \
     "/restart zapret — перезапустить zapret" \
-    "Пришлите архивы .zip (или файлы .conf) с серверами WireGuard — бот проверит каждый и добавит рабочие запасными туннелями" \
+    "Пришлите архивы .zip (или файлы .conf) с серверами WireGuard — бот проверит каждый и добавит рабочие запасными туннелями"     "Серверы AmneziaWG (AWG 2.0, в конфиге есть Jc, H1…) — так же файлами; /awg — проверить присланные ещё раз" \
     "Пришлите ссылку vless:// (текстом или файлом .txt) — бот настроит Xray, а сообщение со ссылкой удалит" \
     "Пришлите ссылку на подписку VLESS (https://…) или файл .txt со списком ключей — роутер проверит их и оставит 8 лучших как аварийный путь для Claude и ChatGPT; /vless check — перепроверить" \
     "/vless — VLESS: работает ли, какие сайты через него (по умолчанию никакие); /site add example.com vless — свой сайт через VLESS" \
@@ -144,6 +141,7 @@ command_of() {
     quic) echo "/quic $a" ;;
     "$W_TUNE"*|подобр*|Подобр*) echo /tune ;;
     wgb) echo "/wgb $a" ;;
+    awg) echo "/awg $a" ;;
     vsub) echo "/vsub $a" ;;
     vsos) echo "/vsos $a" ;;
     *.*) d=$(echo "$w" | sed -e 's#^[a-z]*:[\]*/[\]*/##' -e 's#[\]*/.*##' -e 's/^www\.//')    # a link or an address: check it
@@ -332,11 +330,11 @@ YouTube этих устройств идёт через VPN: стабильне�
                 ""|status) reply "$(sh "$APP" ai status --plain 2>&1 | pretty | nocmd)" "$AI_KB" ;;
                 on)   reply "Включаю резерв для нейросетей, это до двух минут…"
                       reply "$(sh "$APP" ai on --plain 2>&1 | pretty | nocmd | tail -n 8)" "$AI_KB" ;;
-                vpn|zdns|proxy|dns|next|auto|vless)
-                      reply "$(case $2 in vpn) echo "Пускаю Claude и ChatGPT через VPN" ;; vless) echo "Пускаю Claude и ChatGPT через VLESS" ;; next) echo "Ищу следующий рабочий путь" ;;
+                vpn|zdns|proxy|dns|next|auto|vless|awg)
+                      reply "$(case $2 in vpn) echo "Пускаю Claude и ChatGPT через VPN" ;; vless) echo "Пускаю Claude и ChatGPT через VLESS" ;; awg) echo "Пускаю Claude и ChatGPT через AmneziaWG" ;; next) echo "Ищу следующий рабочий путь" ;;
                                auto) echo "Выбираю лучший рабочий путь" ;; *) echo "Переключаю" ;; esac), это до двух минут…"
                       reply "$(sh "$APP" ai "$2" --plain 2>&1 | pretty | nocmd)" "$AI_KB" ;;
-                *)    reply "Можно: /ai, /ai vpn, /ai vless, /ai next, /ai auto" "$AI_KB" ;;
+                *)    reply "Можно: /ai, /ai vpn, /ai awg, /ai vless, /ai next, /ai auto" "$AI_KB" ;;
               esac ;;
     /vless)   # VLESS (lib/vless.sh): its state; own sites through it one by one (off by default), each asked first
               case $2 in
@@ -375,6 +373,11 @@ YouTube этих устройств идёт через VPN: стабильне�
 
 Видео на телефоне тормозит, а серверы прислали мало? Включите другой способ, посмотрите видео минуту-две и снова нажмите «Видео на телефоне тормозит» (/quic)." "$(buttons "$@")" ;;
               esac ;;
+    /awg)     # AmneziaWG: the configs kept by the last files sent, checked again (one at a time: awg-check's lock)
+              awg_have || { reply "Серверов AmneziaWG нет — пришлите архив .zip или файлы .conf."; return; }
+              reply "Проверяю серверы AmneziaWG по одному (15–20 с на каждый). Пришлю итог."
+              ( reply "$(awg_run)" ) </dev/null >/dev/null 2>&1 &
+              [ -n "$SB_BOT_ONCE" ] && wait ;;
     /wgb)     nf=$(ls "$S/wg-in" 2>/dev/null | wc -l | tr -d ' ')
               case $2 in
                 drop) rm -rf "$S/wg-in"; reply "Присланные файлы удалены." ;;
@@ -452,10 +455,18 @@ run_pending() {
     wgb)    [ -d "$S/wg-in" ] || { reply "Файлов нет — пришлите их снова."; return; }
             rm -rf "$S/wg-job"; mv "$S/wg-in" "$S/wg-job"; date +%s > __CONF__/wgb.running
             reply "Начинаю проверку серверов. Пришлю итог, когда закончу."
-            # can take an hour: it goes on by itself; the files with keys are wiped by wg-batch (SB_ANSWERS_RM)
-            ( out=$(SB_ANSWERS_RM=1 sh "$APP" wg-batch --conf "$S/wg-job" --plain 2>&1 | pretty | tail -n 14)
+            # can take an hour: it goes on by itself; the files with keys are wiped by wg-batch (SB_ANSWERS_RM).
+            # AmneziaWG configs first go to their own check (awg_split, awg_run); the rest is plain WireGuard
+            ( na=$(awg_split "$S/wg-job"); outa=""; outw=""
+              [ "${na:-0}" -gt 0 ] && outa=$(awg_run)
+              if [ -n "$(find "$S/wg-job" -type f 2>/dev/null | head -n 1)" ]; then
+                outw=$(SB_ANSWERS_RM=1 sh "$APP" wg-batch --conf "$S/wg-job" --plain 2>&1 | pretty | tail -n 14)
+                outw=${outw:-Проверка WireGuard не удалась.}
+              fi
               rm -rf "$S/wg-job" __CONF__/wgb.running
-              reply "${out:-Проверка не удалась.}" ) </dev/null >/dev/null 2>&1 &
+              reply "$outa${outa:+${outw:+
+
+}}$outw" ) </dev/null >/dev/null 2>&1 &
             [ -n "$SB_BOT_ONCE" ] && wait
             ;;
   esac
@@ -471,7 +482,7 @@ doc_in() {
     *.zip|*.ZIP) ext=zip ;;
     *.conf|*.CONF) ext=conf ;;
     *.txt|*.TXT) ext=txt ;;
-    *) reply "Этот файл мне не подходит. Пришлите архив .zip или файлы .conf с серверами WireGuard — проверю их и добавлю рабочие. Ссылку vless:// — текстом или файлом .txt."; return ;;
+    *) reply "Этот файл мне не подходит. Пришлите архив .zip или файлы .conf с серверами WireGuard или AmneziaWG — проверю их и добавлю рабочие. Ссылку vless:// — текстом или файлом .txt."; return ;;
   esac
   fp=$(curl -s --max-time 20 "$API/getFile" -d file_id="$fid" | sed -n 's/.*"file_path":"\([^"]*\)".*/\1/p' | sed 's#\\/#/#g')
   [ -n "$fp" ] || { reply "Не удалось получить файл (Telegram отдаёт ботам файлы до 20 МБ)."; return; }
@@ -486,11 +497,43 @@ doc_in() {
     return
   fi
   mkdir -p "$S/wg-in"; chmod 700 "$S/wg-in"
-  k=$(( $(ls "$S/wg-in" | wc -l) + 1 )); out="$S/wg-in/$k.$ext"
+  # the name kept after the number: the AmneziaWG check reports servers by file name (awg_split)
+  k=$(( $(ls "$S/wg-in" | wc -l) + 1 )); out="$S/wg-in/$k-$(printf %s "${fname%.*}" | tr -c 'A-Za-z0-9_-' '_' | cut -c1-40).$ext"
   ( umask 077; curl -s --max-time 60 -o "$out" "https://api.telegram.org/file/bot$TOKEN/$fp" )
   [ -s "$out" ] || { rm -f "$out"; reply "Не удалось скачать файл — пришлите его ещё раз."; return; }
   log "file received ($ext)"
   reply "Получил файл ($k). Пришлите остальные, затем нажмите кнопку." "$(buttons "Проверить и добавить|wgb go" "Отменить|wgb drop")"
+}
+
+# AmneziaWG (AWG 2.0: plain WireGuard ends at Zapret KVN on 28.12.2026, KeeneticOS 3.8.7 cannot AWG 2.0):
+# amneziawg-go on the router, checked by scripts/awg-check.sh (each config on its own interface in turn, only file
+# names and numbers in the report). The configs: $AWG_DIR/check, mode 600, replaced by the next files sent.
+AWG_DIR=__CONF__/awg
+# no "*" in here: the bot runs with "set -f" (message text never becomes file names), so find, not globs
+awg_have() { [ -n "$(find "$AWG_DIR/check" -type f -name '*.conf' 2>/dev/null | head -n 1)" ]; }
+awg_split() {   # awg_split DIR: moves the AWG configs (Jc/H1/I1/S1 lines) of DIR's files and archives to $AWG_DIR/check; prints how many
+  find "$1" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.ZIP' \) > "$S/awg-zips"
+  while IFS= read -r z; do
+    mkdir -p "$z.d"; unzip -qq -o "$z" -d "$z.d" >/dev/null 2>&1
+    # an archive with AWG configs is used from what came out of it; one without stays as it was for wg-batch
+    if grep -rqilE '^[[:space:]]*(jc|jmin|h1|i1|s1)[[:space:]]*=' "$z.d" 2>/dev/null; then rm -f "$z"; else rm -rf "$z.d"; fi
+  done < "$S/awg-zips"; rm -f "$S/awg-zips"
+  _n=0
+  find "$1" -type f \( -name '*.conf' -o -name '*.CONF' \) > "$S/awg-list"
+  while IFS= read -r f; do
+    grep -qiE '^[[:space:]]*(jc|jmin|h1|i1|s1)[[:space:]]*=' "$f" 2>/dev/null || continue
+    if [ $_n = 0 ]; then mkdir -p "$AWG_DIR/check"; chmod 700 "$AWG_DIR" "$AWG_DIR/check"; find "$AWG_DIR/check" -type f -name '*.conf' -exec rm -f {} \;; fi
+    _n=$((_n + 1))
+    b=$(basename "$f"); b=${b%.*}; case $f in "$1"/[0-9]*-*) b=${b#*-} ;; esac   # doc_in's number off
+    b=$(printf %s "$b" | tr -c 'A-Za-z0-9_.-' '_'); [ -e "$AWG_DIR/check/$b.conf" ] && b=$b-$_n
+    mv "$f" "$AWG_DIR/check/$b.conf"; chmod 600 "$AWG_DIR/check/$b.conf"
+  done < "$S/awg-list"
+  rm -f "$S/awg-list"; echo $_n
+}
+awg_run() {   # the AWG check of $AWG_DIR/check: its report
+  _o=$(sh "${SB_T_AWGC:-__CONF__/app/scripts/awg-check.sh}" "$AWG_DIR/check" 2>&1 | tail -n 40)
+  printf 'AmneziaWG:
+%s' "${_o:-проверка не удалась}"
 }
 
 # a VLESS link sent as text (lib/vless.sh): kept in a private file only while "vless set" reads it, never logged or
@@ -585,6 +628,7 @@ while :; do
 done
 exit 0
 EOF
+} | script_subst | sed "s|__NFQ__|$NFQ|g"
 }
 
 # "install.sh act ...": small actions the bot asks for (it confirms with the owner first)

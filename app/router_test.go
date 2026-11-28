@@ -32,6 +32,34 @@ func TestInstallerBundled(t *testing.T) {
 	}
 }
 
+func TestRouterArch(t *testing.T) {
+	for _, c := range []struct {
+		out  []string
+		want string
+	}{
+		{[]string{"mips", "l"}, "mipsle"}, {[]string{"mips", "b"}, "mips"}, {[]string{"mips"}, ""},
+		{[]string{"mipsel"}, "mipsle"}, {[]string{"aarch64", "l"}, "arm64"}, {[]string{"armv7l", "l"}, "arm"},
+		{[]string{"mips64", "b"}, ""}, {[]string{"x86_64", "l"}, ""}, {nil, ""},
+	} {
+		if got := routerArch(c.out); got != c.want {
+			t.Errorf("routerArch(%q) = %q, want %q", c.out, got, c.want)
+		}
+	}
+}
+
+// The AmneziaWG archives, when built (tools/awgbuild/build.sh): one per CPU, each holding awg/ARCH/ both programs.
+func TestAWGBundled(t *testing.T) {
+	m, _ := filepath.Glob(filepath.Join("installer", "awg", "switchback-awg-*.tar.gz"))
+	if len(m) == 0 {
+		t.Skip("AmneziaWG archives not built (sh tools/awgbuild/build.sh)")
+	}
+	for _, a := range []string{"mipsle", "mips", "arm", "arm64"} {
+		if _, err := installerFS.ReadFile("installer/awg/switchback-awg-" + a + ".tar.gz"); err != nil {
+			t.Errorf("%s: not embedded: %v", a, err)
+		}
+	}
+}
+
 // serve starts a fake router with key and returns its host and port.
 func serve(t *testing.T, sh string, env []string, key ssh.Signer) (string, int) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

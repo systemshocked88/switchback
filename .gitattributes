@@ -4,3 +4,5 @@
 # Lists read on the router: Linux line endings too.
 lists/* text eol=lf
 panel/* text eol=lf
+# The AmneziaWG sums are read on the router too.
+lib/awg.sha256 text eol=lf

@@ -102,12 +102,17 @@ vpn_routes() {
 # the job that adds new addresses of VPN sites (every minute by cron, works every 5th) and, when
 # "sites video on" was given, looks every minute for YouTube video servers that got cut off
 sites_job() {
-script_subst <<'EOF' | sed "s|__XRAYINIT__|$VLESS_INIT|g"
+{ cat <<'EOF'
 #!/bin/sh
 # Own sites through VPN (switchback): every 5 minutes, routes for new addresses of those sites;
 # every minute, YouTube video servers that stopped answering directly (if "sites video on").
 export PATH=__PATH__
 [ -f __CONF__/app/install.sh ] || exit 0
+EOF
+once_func
+cat <<'EOF'
+# one run at a time: a refresh of many sites outlived the minute (once: a dead run's lock is taken at once)
+once __STATE__/sb-sites.lock || exit 0
 m=$(date +%M); m=${m#0}
 # own sites through VLESS: Xray back after a crash (its service puts the redirect rules back too)
 grep -q '^vless ' __CONF__/sites 2>/dev/null && [ -x __XRAYINIT__ ] && __XRAYINIT__ ensure >/dev/null 2>&1
@@ -117,6 +122,7 @@ else exit 0; fi
 sh __CONF__/app/install.sh sites refresh $what --plain >/dev/null 2>&1
 exit 0
 EOF
+} | script_subst | sed "s|__XRAYINIT__|$VLESS_INIT|g"
 }
 
 # video_stuck: addresses of HTTPS servers that devices at home get no answer from, out of the kernel's table of

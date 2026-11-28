@@ -49,6 +49,15 @@ case " $* " in *" -K "*)
   done < "$cfg"
   exit 0 ;;
 esac
+# Cloudflare's trace (the exit country): trace-none = no answer; loc-IP by address, loc-vless through Xray, loc-default, else NL
+case "$*" in *cdn-cgi/trace*)
+  [ -f "$D/trace-none" ] && exit 28
+  _ti=""; _tp=""; for a; do [ "$_tp" = --resolve ] && _ti=${a##*:}; _tp=$a; done
+  _tl=NL; [ -f "$D/loc-default" ] && read -r _tl < "$D/loc-default"
+  case "$*" in *--socks5*) [ -f "$D/loc-vless" ] && read -r _tl < "$D/loc-vless" ;; esac
+  [ -n "$_ti" ] && [ -f "$D/loc-$_ti" ] && read -r _tl < "$D/loc-$_ti"
+  printf 'fl=1\nloc=%s\ntls=TLSv1.3\n' "$_tl"; exit 0 ;;
+esac
 # the check of a subscription's keys (lib/vsub.sh): a temporary Xray's port -> its server (vsub-map, written by the fake
 # xray); per server: vsub-dead-HOST, vsub-noclaude-HOST, vsub-nogpt-HOST, vsub-notg-HOST, vsub-ms-HOST (seconds, 0.300), vsub-sec-HOST
 # (the 3 MB download, 4.0; vsub-noovh-HOST: OVH's gives nothing, vsub-nocf-HOST: Cloudflare's; vsub-cut-HOST: "SECONDS
@@ -81,7 +90,8 @@ esac
 # through Xray's SOCKS port (lib/vless.sh): vless-dead = nothing opens through VLESS
 case "$*" in *--socks5-hostname*) [ -f "$D/vless-dead" ] && { printf 000; exit 7; }; printf 200; exit 0 ;; esac
 # tg-down: Telegram does not answer (the VPN is down) — for the reserve channel
-case "$*" in *api.telegram.org*) [ -f "$D/tg-down" ] && { printf 000; exit 7; } ;; esac
+case "$*" in *api.telegram.org*) [ -f "$D/tg-down" ] && { printf 000; exit 7; }
+  [ -f "$D/tg-flaky" ] && { rm -f "$D/tg-flaky"; printf 000; exit 7; } ;; esac   # tg-flaky: one request fails
 # net-down: ordinary sites do not open either (the internet is down)
 case "$*" in *ya.ru*|*www.google.com*) [ -f "$D/net-down" ] && { printf 000; exit 7; } ;; esac
 case "$*" in *getUpdates*offset*)
@@ -125,6 +135,7 @@ case "$*" in
     if [ -f "$D/node-miss-$ip" ]; then _m=$(cat "$D/node-miss-$ip")
       [ "$_m" -gt 0 ] && { echo $((_m - 1)) > "$D/node-miss-$ip"; printf '000 0'; exit 28; }; fi
     [ -f "$D/node-code-$ip" ] && { printf '%s 0.010' "$(cat "$D/node-code-$ip")"; exit 0; }   # the service refuses: 403, 451
+    [ -f "$D/all-403" ] && { printf '403 0.010'; exit 0; }                                    # every node refuses
     # node-tunnelonly-IP: answers only through the tunnel (our route), not by the WAN device (seen 20.11.2026)
     [ -f "$D/node-tunnelonly-$ip" ] && case "$*" in *"--interface ppp0"*) printf '000 0'; exit 28 ;; esac
     # node-slowbody-IP: answers at once, the whole page outruns the time limit (seen 20.11.2026): only HEAD (-I) passes

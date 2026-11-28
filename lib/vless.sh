@@ -462,7 +462,8 @@ vless_sos_on() {
   [ -f "$SB_DIR/vless.sos.no" ] && { skip "вы отказались: пока туннель WireGuard не оживёт, через VLESS сайты не пускаю"; return 1; }
   [ -f "$SB_DIR/vless.sos" ] && { skip "Telegram, Instagram и сайты уже идут через VLESS"; return 0; }
   [ "$DRY" = 1 ] && { dry "пустить Telegram, Instagram и сайты через VPN временно через VLESS"; return 0; }
-  vless_ips_set sos:telegram $TG_NETS
+  # Telegram: not while AmneziaWG carries it (lib/awg.sh: the failover tries AWG first)
+  _stg="Telegram, "; if [ -f "$SB_DIR/awg.tg" ]; then _stg=""; else vless_ips_set sos:telegram $TG_NETS; fi
   vless_ips_set sos:instagram $META_NETS
   _sn=0
   for _sd in $(awk '$1 == "vpn" {print $2}' "$SB_DIR/sites" 2>/dev/null); do
@@ -472,8 +473,8 @@ vless_sos_on() {
   ( umask 077; echo "$(date +%s) $_sn" > "$SB_DIR/vless.sos" )
   vless_running || vless_start
   vless_sync
-  ok "все туннели WireGuard мертвы: Telegram, Instagram и свои сайты через VPN ($_sn) временно идут через VLESS"
-  vsub_tell "✗ Ни один туннель WireGuard не отвечает. Временно пустил через VLESS Telegram, Instagram и свои сайты через VPN ($_sn). Это последний путь: процессор роутера загружен сильнее, видео может тормозить. Как только любой туннель оживёт — верну всё на него сам и напишу." "$VLESS_SOS_KB"
+  ok "все туннели WireGuard мертвы: ${_stg}Instagram и свои сайты через VPN ($_sn) временно идут через VLESS"
+  vsub_tell "✗ Ни один туннель WireGuard не отвечает. Временно пустил через VLESS ${_stg}Instagram и свои сайты через VPN ($_sn). Это последний путь: процессор роутера загружен сильнее, видео может тормозить. Как только любой туннель оживёт — верну всё на него сам и напишу." "$VLESS_SOS_KB"
   log "vless sos: on (telegram, meta, vpn sites: $_sn)"
   return 0
 }

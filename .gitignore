@@ -2,3 +2,6 @@
 app/build/bin/
 app/frontend/wailsjs/
 app/installer/
+
+# AmneziaWG programs built by tools/awgbuild/build.sh (not kept in git: lib/awg.sha256 holds their sums)
+tools/awgbuild/out/

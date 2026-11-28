@@ -10,6 +10,9 @@
 #   proxy:IP   a spare proxy address (lists/ai-*-proxies.nets), in list order
 #   vpn        the real addresses (plain DNS 1.1.1.1, like Meta: ai_ns), routes to them through
 #              that tunnel, checked in the kernel's table (Keenetic sets an "auto" route only while the tunnel is up)
+#   awg        AmneziaWG (lib/awg.sh, scripts/awg.sh): the real addresses (plain DNS 1.1.1.1, else the router's), one rule
+#              each into the tunnel awg0 (up only while somebody uses it). Tested through it (user "ai-test", dropped
+#              when the lock goes). No amneziawg-go/awgset or no working server: no such path
 #   vless      Xray (lib/vless.sh), last: it is heavy for a small router. The real addresses (DoH to 1.1.1.1
 #              through Xray itself, else plain DNS) go into its ipset: TCP to them is redirected into Xray, which
 #              reads the site's name and lets the VLESS server resolve it. Tested through Xray's SOCKS port.
@@ -51,7 +54,7 @@ ai_cur()   { cat "$(ai_dir)/cur.$1" 2>/dev/null; }
 ai_path_title() {   # the words for a path in messages
   case $1 in
     dns) echo "DNS-сервис (как было настроено)" ;; zdns) echo "Zapret DNS" ;; vpn) echo "VPN (туннель $(sites_tunnel))" ;;
-    proxy:*) echo "запасной адрес ${1#proxy:}" ;; vless) echo "VLESS (Xray)" ;; none|"") echo "не выбран" ;; *) echo "$1" ;;
+    proxy:*) echo "запасной адрес ${1#proxy:}" ;; vless) echo "VLESS (Xray)" ;; awg) awg_title ;; none|"") echo "не выбран" ;; *) echo "$1" ;;
   esac
 }
 # ai_domain DOMAIN: one of the AI services' names (or a subdomain): those go through VPN by "ai via vpn"
@@ -106,18 +109,33 @@ ai_conf_set() {   # ai_conf_set KEY VALUE
   else echo "$1=$2" >> "$SB_DIR/ai.conf"; fi
 }
 
-# one change at a time: the minute job, the bot and a command by hand (a lock left by a reboot: 10 min)
+# one change at a time: the minute job, the bot and a command by hand. The holder's PID inside: a lock of a process
+# that is gone (killed, a reboot) is taken at once; one without a PID (older versions) after 10 min
 ai_lock() {
   l=$(ai_dir)/busy; mkdir -p "$(ai_dir)"; w=0
   until mkdir "$l" 2>/dev/null; do
-    t=$(date -r "$l" +%s 2>/dev/null || echo 0)
-    [ $(( $(date +%s) - t )) -gt 600 ] && { rm -rf "$l"; continue; }
+    t=$(date -r "$l" +%s 2>/dev/null || echo 0); _lp=$(cat "$l/pid" 2>/dev/null)
+    if [ $(( $(date +%s) - t )) -gt 600 ] || { [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; }; then rm -rf "$l"; continue; fi
     w=$((w+1)); [ "$w" -gt "${SB_LOCK_WAIT:-90}" ] && { bad "занято: идёт переключение, повторите через минуту"; return 1; }
     sleep 1
   done
-  AI_LOCKED=1
+  echo $$ > "$l/pid"
+  AI_LOCKED=1; AI_SAVE=""
 }
-ai_unlock() { [ "$AI_LOCKED" = 1 ] && rm -rf "$(ai_dir)/busy"; AI_LOCKED=0; }
+# the router's settings are saved once, when the change ends (each ai_apply saved them: ~30 saves a morning on
+# 28.11.2026, each a write of the whole configuration to flash by the busy ndm)
+ai_unlock() {
+  [ "$AI_LOCKED" = 1 ] || return 0
+  if [ "$AI_SAVE" = 1 ] || [ "$CLI_CHANGED" = 1 ]; then pf_save >/dev/null 2>&1 || log "ai: the router did not save its settings"; CLI_CHANGED=0; fi
+  ai_awg_untest
+  AI_SAVE=""; rm -rf "$(ai_dir)/busy"; AI_LOCKED=0
+}
+# ai_save: what save_if_changed was in a change: under the lock only noted (one save in ai_unlock), RC read again
+ai_save() {
+  [ "$CLI_CHANGED" = 1 ] || return 0
+  [ "$AI_LOCKED" = 1 ] || { save_if_changed; return; }
+  AI_SAVE=1; CLI_CHANGED=0; pf_reload
+}
 
 # ---------- DNS over HTTPS ----------
 # ai_query NAME: a DNS question (type A, id 0 as DoH wants) in wire format. No subshells: the label length
@@ -255,6 +273,7 @@ ai_cands() {
   pf_zapret_installed && echo zdns
   for _ci in $(ai_proxies "$1"); do echo "proxy:$_ci"; done
   [ -n "$(sites_tunnel)" ] && echo vpn
+  awg_ready && echo awg
   vless_on && echo vless
   return 0
 }
@@ -263,7 +282,7 @@ ai_old() { awk -v n="$1" '$1 == n { print $2; exit }' "$(ai_dir)/pinned" 2>/dev/
 # ai_free_probe GROUP: the service's probe name back to what it had (versions before 20.11.2026 pinned it too)
 ai_free_probe() {
   _fp=$(ai_svc_probe "$1"); _fo=$(ai_old "$_fp"); [ -n "$_fo" ] || return 0
-  pf_host_restore "$_fp" "$_fo"; CLI_CHANGED=1; save_if_changed
+  pf_host_restore "$_fp" "$_fo"; CLI_CHANGED=1; ai_save
   _ff=$(ai_dir)/pinned; awk -v n="$_fp" '$1 != n' "$_ff" > "$_ff.tmp"; mv "$_ff.tmp" "$_ff"
 }
 
@@ -343,8 +362,25 @@ ai_test() {
           _tf=$(ai_ns "$AI_FRAME" | awk '{print $2; exit}'); [ -n "$_tf" ] || return 0
           ai_frame_ok "$1" $(ai_bind "$AI_DEV" "$_tf") --resolve "$AI_FRAME:443:$_tf"; return ;;
     vless) vless_alive "$_tp" && ai_frame_ok "$1" --socks5-hostname "127.0.0.1:$VLESS_SOCKS"; return ;;
+    awg)  AI_ADDR=$(ai_awg_ns "$_tp" | awk '{print $2; exit}'); [ -n "$AI_ADDR" ] || return 1
+          _tf=""; [ "$1" = claude ] && _tf=$(ai_awg_ns "$AI_FRAME" | awk '{print $2; exit}')
+          # through the tunnel: the test addresses routed into it (the group's own path, if awg, keeps its addresses)
+          awg_run use ai-test "$AI_ADDR" $_tf >/dev/null 2>&1 || { AI_WHY="AmneziaWG не поднялся"; return 1; }
+          ai_alive "$AI_ADDR" "$_tp" || return 1
+          [ -n "$_tf" ] || return 0
+          ai_frame_ok "$1" --resolve "$AI_FRAME:443:$_tf"; return ;;
   esac
   [ -n "$AI_ADDR" ] && ai_alive "$AI_ADDR" "$_tp"
+}
+# ai_awg_ns NAME...: "NAME IP" by plain DNS 1.1.1.1, else by the router's DNS (with every tunnel dead the first may not answer)
+ai_awg_ns() {
+  _wa=$(ai_ns "$@"); [ -n "$_wa" ] && { echo "$_wa"; return 0; }
+  for _wn; do _wi=$(site_ips "$_wn" | awk 'NR == 1'); [ -n "$_wi" ] && echo "$_wn $_wi"; done
+}
+# ai_awg_untest: the test user out of the tunnel (when the lock goes; the last user takes the tunnel down)
+ai_awg_untest() {
+  grep -q '^ai-test ' "$(awg_dir)/awg0.users" 2>/dev/null || return 0
+  awg_run drop ai-test >/dev/null 2>&1
 }
 
 # NOT DONE ANY MORE: "ip name-server 1.1.1.1 DOMAIN" for the group's domains (so any name under them resolved on
@@ -373,7 +409,8 @@ ai_unpin() {
   ai_free_probe "$1"
   for n in $(ai_names "$1"); do
     o=$(ai_old "$n"); [ -n "$o" ] || continue
-    pf_host_restore "$n" "$o"; CLI_CHANGED=1
+    # only a name that differs: each change is two ndmc calls for the router's busy ndm ("-": no pin before)
+    [ "$(pf_host_pinned "$n")" = "${o#-}" ] || { pf_host_restore "$n" "$o"; CLI_CHANGED=1; }
     awk -v n="$n" '$1 != n' "$f" > "$f.tmp"; mv "$f.tmp" "$f"
   done
 }
@@ -488,7 +525,7 @@ ai_apply() {
         awk -v g="$g" -v i="$ip" '$1 == g && $2 == i {f=1} END {exit !f}' "$f" 2>/dev/null || echo "$g $ip $t" >> "$f"
         good="$good $ip"
       done
-      pf_save >/dev/null 2>&1; CLI_CHANGED=0; pf_reload
+      if [ "$CLI_CHANGED" = 1 ]; then ai_save; else pf_reload; fi   # applied at once; saved when the switch ends
       ok_ips=""
       for ip in $good; do
         if [ "$DRY" = 1 ] || ai_route_ok "$ip" "$AI_DEV"; then ok_ips="$ok_ips $ip"; else failed="$failed $ip"; fi
@@ -510,7 +547,14 @@ ai_apply() {
       vless_ips_set "ai:$g" $(echo "$ans" | awk '{print $2}' | sort -u); vless_sync
       echo "$ans" | while read -r n ip; do ai_pin "$n" "$ip"; done
       CLI_CHANGED=1 ;;
+    awg)
+      ans=$(ai_awg_ns $names); [ -n "$ans" ] || { AI_WHY="адреса не узнать ни через DNS $AI_VPN_NS, ни через DNS роутера"; return 1; }
+      [ "$DRY" = 1 ] || awg_run use "ai:$g" $(echo "$ans" | awk '{print $2}' | sort -u) >/dev/null 2>&1 ||
+        { AI_WHY="AmneziaWG не поднялся (ни один сервер не заработал)"; return 1; }
+      echo "$ans" | while read -r n ip; do ai_pin "$n" "$ip"; done
+      CLI_CHANGED=1 ;;
   esac
+  case $p in awg) ;; *) [ "$DRY" = 1 ] || ! grep -q "^ai:$g " "$(awg_dir)/awg0.users" 2>/dev/null || awg_run drop "ai:$g" >/dev/null 2>&1 ;; esac
   case $p in vpn) ;; *) ai_routes_clear "$g" ;; esac
   ai_subs_off "$g"
   case $p in vless) ;; *) vless_ips_del "ai:$g" && vless_sync ;; esac
@@ -519,14 +563,48 @@ ai_apply() {
     sw=$(ai_dir)/switches; o=$(ai_cur "$g")
     { tail -n 19 "$sw" 2>/dev/null; echo "$(date +%s) $g ${o:-none} $p"; } > "$sw.tmp"; mv "$sw.tmp" "$sw"
     echo "$p" > "$(ai_dir)/cur.$g"; date +%s > "$(ai_dir)/since.$g"
+    rm -f "$(ai_dir)/trial.$g" "$(ai_dir)/revert.$g"   # a return on trial ends with any change of path
   fi
   [ "$p" = vless ] || rm -f "$(ai_dir)/shared.$g"
   ai_unshare "$g"
   # the first path that passes is the best one: the job then stops trying to go back
   if [ "$p" = "$(ai_cands "$g" | awk 'NR == 1')" ]; then rm -f "$(ai_dir)/best.$g"; touch "$(ai_dir)/best.$g"; else rm -f "$(ai_dir)/best.$g"; fi
-  save_if_changed
+  ai_save
   log "ai: $g -> $p"
   return 0
+}
+
+# ---------- the exit country ----------
+# 21.11.2026 22:20: the hourly return took both groups from VPN (NL) to node 185.4.64.180 (US): any HTTP answer counted
+# as "works", and claude.ai gives programs 403 on a healthy path too. Cloudflare's /cdn-cgi/trace says the country.
+# ai_loc NAME CURL-ARGS...: the two letters, empty when unknown
+ai_loc() {
+  _ln=$1; shift
+  for _lt in 1 2; do
+    _lv=$(curl -s --connect-timeout 5 --max-time 8 "$@" "https://$_ln/cdn-cgi/trace" 2>/dev/null |
+      awk -F= '$1 == "loc" && $2 ~ /^[A-Z][A-Z]/ && $2 !~ /^XX/ { print substr($2, 1, 2); exit }')
+    [ -n "$_lv" ] && { echo "$_lv"; return 0; }
+    [ "$_lt" = 2 ] || ai_nap 1
+  done
+}
+# ai_path_loc GROUP PATH [ADDRESS]: the exit country of this path, asked the way the path goes
+ai_path_loc() {
+  _pn=$(ai_probe "$1"); _pa=${3:-$(site_ips "$_pn" | awk 'NR == 1')}
+  case $2 in
+    vless) ai_loc "$_pn" --socks5-hostname "127.0.0.1:$VLESS_SOCKS" ;;
+    awg)   [ -n "$_pa" ] || return 0; ai_loc "$_pn" --resolve "$_pn:443:$_pa" ;;   # its rule carries it into the tunnel
+    vpn)  _pt=$(sites_tunnel); [ -n "$_pt" ] && [ -n "$_pa" ] || return 0
+           ai_loc "$_pn" $(ai_bind "$(pf_wg_dev "$_pt")" "$_pa") --resolve "$_pn:443:$_pa" ;;
+    *)     [ -n "$_pa" ] || return 0; _pw=$(wan_dev)   # past our VPN routes, as the path will go without them
+           ai_loc "$_pn" ${_pw:+$(ai_bind "$_pw" "$_pa")} --resolve "$_pn:443:$_pa" ;;
+  esac
+}
+# ai_note_loc GROUP: remember the country of the group's path ("NOW" or "NOW BEFORE" after a change) for "ai status"
+ai_note_loc() {
+  _nf=$(ai_dir)/loc.$1; _nl=$(ai_path_loc "$1" "$(ai_cur "$1")"); [ -n "$_nl" ] || return 0
+  _no=$(awk 'NR == 1 {print $1}' "$_nf" 2>/dev/null)
+  if [ -n "$_no" ] && [ "$_no" != "$_nl" ]; then log "ai: $1: exit country changed: $_no -> $_nl"; echo "$_nl $_no" > "$_nf"
+  else echo "$_nl" > "$_nf"; fi
 }
 
 # ai_switch GROUP [FROM]: the best path that passes the test (FROM is skipped); 1 when none does
@@ -593,6 +671,7 @@ ai_tick() {
         ai_fell "$g" "$cur"
         if ai_switch "$g" "$cur"; then
           rm -f "$d/bad.$g"
+          ai_note_loc "$g"   # a real death may change the country: allowed (access first), said in the log and the status
           if [ -f "$d/alarm.$g" ]; then rm -f "$d/alarm.$g"
             ai_tell "$(ai_title "$g") снова открывается: путь — $(ai_path_title "$AI_NEW"). Делать ничего не нужно." "$AI_KB"
           else
@@ -613,6 +692,8 @@ ai_tick() {
                 ai_apply "$g" vpn && { echo "$now" > "$d/vpn.$g"; sites_tunnel > "$d/tun.$g"; } || log "ai: $g: refresh: $AI_WHY" ;;
           vless) [ $((now - $(cat "$d/vless.$g" 2>/dev/null || echo 0))) -ge $((VPN_REFRESH_MIN * 60)) ] || continue
                 ai_apply "$g" vless && echo "$now" > "$d/vless.$g" || log "ai: $g: refresh: $AI_WHY" ;;
+          awg)  [ $((now - $(cat "$d/awg.$g" 2>/dev/null || echo 0))) -ge $((VPN_REFRESH_MIN * 60)) ] || continue
+                ai_apply "$g" awg && echo "$now" > "$d/awg.$g" || log "ai: $g: refresh: $AI_WHY" ;;
         esac ;;
       frame)   # Claude opens, its artifacts answer 451 by this path (the job): another path where they open, if any
         [ "$g" = claude ] || continue
@@ -625,15 +706,38 @@ ai_tick() {
         else log "ai: claude: artifacts answer 451 by $cur and no other path opens them: stays, tries again in $BACK_MIN min"; fi ;;
       back)
         [ "$MODE" = auto ] && [ ! -f "$d/best.$g" ] || continue
+        _bl=""
         for c in $(ai_cands "$g"); do
           [ "$c" = "$cur" ] && break
           ai_fell_recent "$g" "$c" && { log "ai: $g: $c fell recently: not back yet"; continue; }
           ai_test "$g" "$c" || continue
           ai_nap 5; ai_test "$g" "$c" || { log "ai: $g: $c passed once, then not: stays on $cur"; continue; }   # steady, not a lucky try
+          # an HTTP answer (even 403) does not prove the path fits: only the same exit country as the working path does.
+          # Not known or another: stays, in the log only
+          _cl=$(ai_path_loc "$g" "$c" "$AI_ADDR")
+          if [ "$cur" != none ]; then
+            [ -n "$_bl" ] || _bl=$(ai_path_loc "$g" "$cur")
+            if [ -z "$_bl" ]; then log "ai: $g: the exit country of $cur is not known: no return, stays"; break; fi
+            if [ -z "$_cl" ]; then log "ai: $g: the exit country of $c is not known: not taken, stays on $cur"; continue; fi
+            if [ "$_cl" != "$_bl" ]; then log "ai: $g: $c goes out in $_cl, $cur in $_bl: not taken, stays on $cur"; continue; fi
+          fi
           ai_apply "$g" "$c" || continue
+          [ "$cur" = none ] || [ -z "$_cl" ] || echo "$cur $_cl $now" > "$d/trial.$g"   # the job watches it for TRIAL minutes
+          ai_note_loc "$g"
           ai_tell "$(ai_title "$g"): лучший путь снова работает — $(ai_path_title "$c") (был: $(ai_path_title "$cur")). Делать ничего не нужно."
           break
         done ;;
+      revert)   # the job saw a return fail (no answer, another country): back to the path it left, the fallen one waits
+        [ -f "$d/revert.$g" ] && [ -f "$d/trial.$g" ] || continue
+        read -r _rp _rl _rt < "$d/trial.$g"; _rw=$(cat "$d/revert.$g"); rm -f "$d/trial.$g" "$d/revert.$g"
+        [ "$MODE" = auto ] || continue
+        ai_fell "$g" "$cur"; log "ai: $g: the return to $cur failed ($_rw): back to $_rp"
+        AI_TRIED=""
+        if ai_test "$g" "$_rp" && ai_apply "$g" "$_rp"; then AI_NEW=$_rp; date +%s > "$d/back"
+        elif ai_switch "$g" "$cur"; then :
+        else AI_TRIED="$cur$AI_TRIED"; ai_alarm "$g"; continue; fi
+        rm -f "$d/bad.$g"; ai_note_loc "$g"
+        ai_tell "$(ai_title "$g"): возврат на $(ai_path_title "$cur") не удался. Вернул: $(ai_path_title "$AI_NEW"). Делать ничего не нужно." "$AI_KB" ;;
     esac
   done
   case $1 in refresh) echo "$now" > "$d/refresh" ;; back) echo "$now" > "$d/back" ;; esac
@@ -646,7 +750,7 @@ ai_tick() {
 # address that answers. auto: back to automatic choice (the best path that passes)
 ai_via() {
   want=$1; h=${2:-$HOURS}
-  case $want in dns|zdns|vpn|vless|proxy|auto|next) ;; *) say "Нужно: ai via vpn|zdns|proxy|dns|vless [часов] | ai auto | ai next"; return 2 ;; esac
+  case $want in dns|zdns|vpn|vless|awg|proxy|auto|next) ;; *) say "Нужно: ai via vpn|zdns|proxy|dns|vless|awg [часов] | ai auto | ai next"; return 2 ;; esac
   case $h in ''|*[!0-9]*) h=$HOURS ;; esac
   ai_on || { bad "резерв для нейросетей выключен: включите его — sh install.sh ai on (или кнопкой в боте)"; return 1; }
   ai_conf_load; ai_lock || return 1
@@ -677,7 +781,8 @@ ai_via() {
                [ "$AI_FRAMEBAD" = 1 ] && warn "артефакты Claude (claudeusercontent.com) этим путём не откроются: ответ 451, выход в стране, закрытой для Anthropic"
              else warn "$title: $AI_WHY — остаётся $(ai_path_title "$cur")"; rc=1; fi ;;
     esac
-    rm -f "$d/bad.$g" "$d/alarm.$g"
+    rm -f "$d/bad.$g" "$d/alarm.$g" "$d/trial.$g" "$d/revert.$g"   # the owner's choice ends a return on trial
+    [ "$(ai_cur "$g")" = "$cur" ] || ai_note_loc "$g"
   done
   case $want in
     auto|next) ai_conf_set MODE auto; ai_conf_set UNTIL 0; date +%s > "$d/back" ;;   # next: no going back for BACK_MIN
@@ -717,6 +822,11 @@ ai_status() {
     case $(cat "$d/state.$g" 2>/dev/null) in
       flaky) note "$(ai_title "$g"): путь работает с перебоями (ответил не с первой попытки)" ;;
       "geo 451") note "$(ai_title "$g"): сервис отвечает отказом по стране (код 451): связь есть, это не обрыв" ;;
+    esac
+    _ll=$(cat "$d/loc.$g" 2>/dev/null)
+    case $_ll in
+      *" "*) note "$(ai_title "$g"): страна выхода ${_ll%% *} (сменилась, была ${_ll#* })" ;;
+      ?*)    note "$(ai_title "$g"): страна выхода $_ll" ;;
     esac
     # the real way: an address of this group inside the redirect into Xray means VLESS, whatever the path is called
     if [ "$c" != vless ] && [ -s "$VLESS_IPS" ]; then
@@ -762,7 +872,7 @@ ai_enable() {
   if [ ! -f "$SB_DIR/ai.conf" ]; then
     sb_conf "$SB_DIR/ai.conf" "резерва для нейросетей" "резерв для нейросетей включён" <<EOF
 # switchback: the AI reserve (lib/ai.sh). Edit and it applies on the next minute.
-# MODE: auto, or a path chosen by hand (dns, zdns, proxy, vpn, vless) until UNTIL (seconds since 1970)
+# MODE: auto, or a path chosen by hand (dns, zdns, proxy, vpn, awg, vless) until UNTIL (seconds since 1970)
 MODE=auto
 UNTIL=0
 # a path chosen by hand holds this many hours
@@ -820,6 +930,7 @@ ai_undo() {   # also the journal line "ai" (uninstall)
     done < "$d/pinned"
   fi
   for g in $AI_GROUPS; do vless_ips_del "ai:$g"; done; vless_sync   # the VLESS path: its addresses out
+  for g in $AI_GROUPS; do grep -q "^ai:$g " "$(awg_dir)/awg0.users" 2>/dev/null && awg_run drop "ai:$g" >/dev/null 2>&1; done   # the AWG path
   ai_subs_off all
   if [ -f "$d/routes" ]; then
     for ip in $(awk '{print $2}' "$d/routes" | sort -u); do
@@ -844,15 +955,15 @@ do_ai() {
     status) ai_status ;;
     via)    ai_via "$2" "$3" ;;
     auto|next) ai_via "$1" ;;
-    vpn|zdns|proxy|dns|vless) ai_via "$1" "$2" ;;
+    vpn|zdns|proxy|dns|vless|awg) ai_via "$1" "$2" ;;
     tick)   ai_tick "$2" ;;
-    *)      say "Нужно: ai on | off | status | via vpn|zdns|proxy|dns|vless [часов] | auto | next"; return 2 ;;
+    *)      say "Нужно: ai on | off | status | via vpn|zdns|proxy|dns|vless|awg [часов] | auto | next"; return 2 ;;
   esac
 }
 
 # the minute job: asks each group's site the way home devices do; calls "install.sh ai tick" only to act
 ai_job() {
-  script_subst <<'EOF' | sed "s|__XRAYINIT__|$VLESS_INIT|g; s|__FRAME__|$AI_FRAME|g"
+  { cat <<'EOF'
 #!/bin/sh
 # AI reserve (switchback): every minute, does Claude (and ChatGPT) open by its current path. Dead DEAD_RUNS runs
 # in a row: "install.sh ai tick fail" takes the best path that works and tells the bot and ntfy.
@@ -866,20 +977,27 @@ MODE=auto; UNTIL=0; DEAD_RUNS=2; BACK_MIN=60; REFRESH_MIN=5; SWITCH_HOLD_MIN=10
 [ -n "$SB_T_HOLD" ] && SWITCH_HOLD_MIN=$SB_T_HOLD
 S=__STATE__/ai-path
 LOG=$S/log
-[ -d "$S/busy" ] && exit 0               # a switch is running (the bot or by hand)
-mkdir -p "$S"
-# one run at a time: on one slow core a late run must not pile onto the next (a lock left by a reboot: 5 min)
-J=$S/job
-if ! mkdir "$J" 2>/dev/null; then
-  [ $(( $(date +%s) - $(date -r "$J" +%s 2>/dev/null || echo 0) )) -gt 300 ] || exit 0
-  rm -rf "$J"; mkdir "$J" 2>/dev/null || exit 0
+if [ -d "$S/busy" ]; then                # a switch is running (the bot or by hand); its process gone: the lock goes
+  _bp=$(cat "$S/busy/pid" 2>/dev/null)
+  if [ -n "$_bp" ]; then kill -0 "$_bp" 2>/dev/null && exit 0
+  else [ $(( $(date +%s) - $(date -r "$S/busy" +%s 2>/dev/null || echo 0) )) -gt 600 ] || exit 0; fi
+  rm -rf "$S/busy"
 fi
-trap 'rm -rf "$J"' EXIT
+mkdir -p "$S"
+EOF
+  once_func
+  calm_func
+  cat <<'EOF'
+# one run at a time (once: a dead run's lock is taken at once, a live one is waited for)
+once "$S/job" || exit 0
 trap 'exit 1' INT TERM
-# a group on the VLESS path: Xray back after a crash (its service also puts the redirect rules back)
-grep -qx vless "$S"/cur.* 2>/dev/null && [ -x __XRAYINIT__ ] && __XRAYINIT__ ensure >/dev/null 2>&1
 [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 400 ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+calm || exit 0                           # overloaded: no check, no count, no switch
+# a group on the VLESS path: Xray back after a crash (its service also puts the redirect rules back)
+grep -qx vless "$S"/cur.* 2>/dev/null && [ -x __XRAYINIT__ ] && __XRAYINIT__ ensure >/dev/null 2>&1
+# a group on the AWG path: the tunnel back after a reboot or a crash (its users are kept)
+grep -qx awg "$S"/cur.* 2>/dev/null && [ -f __CONF__/app/scripts/awg.sh ] && sh __CONF__/app/scripts/awg.sh ensure >/dev/null 2>&1
 now=$(date +%s)
 echo "$now" > "$S/checked"               # for "ai status": when it last looked
 nap() { [ -n "$SB_T_NAP" ] || sleep "$1"; }   # tests do not wait
@@ -908,6 +1026,17 @@ alive() {
   done
   return 1
 }
+# net_ok: ordinary sites that need no path of ours open (asked once a run, only when a group's site does not)
+net_ok() {
+  if [ -z "$net" ]; then
+    net=no
+    for u in https://ya.ru https://www.google.com; do
+      c=$(curl -s -o /dev/null --max-time 6 -w '%{http_code}' "$u" 2>/dev/null)
+      [ -n "$c" ] && [ "$c" != 000 ] && { net=yes; break; }
+    done
+  fi
+  [ "$net" = yes ]
+}
 # state GROUP: what the last run saw, for "ai status"; written only when it changes (the router's flash)
 state() { [ "$(cat "$S/state.$1" 2>/dev/null)" = "$st" ] || echo "$st" > "$S/state.$1"; }
 # frame_ok GROUP: Claude's artifacts do not answer 451 (they went out in a closed country: 20.11.2026, every tunnel)
@@ -917,11 +1046,28 @@ frame_ok() {
   [ "$c" = 451 ] || return 0
   log "claude: artifacts (claudeusercontent.com) answer 451 by $(cat "$S/cur.claude")"; return 1
 }
-need=""; fr=""
+# trial GROUP NAME 1|0 (it answers): 15 minutes after a return to a better path ("PATH-BEFORE COUNTRY TIME" in trial.GROUP)
+# no answer or another exit country: back at once ("ai tick revert"). The country not known this minute: not a failure
+trial() {
+  [ -f "$S/trial.$1" ] || return 0
+  read -r tp tl tt < "$S/trial.$1"
+  if [ $((now - ${tt:-0})) -ge 900 ]; then rm -f "$S/trial.$1"; log "$1: the return held"; return 0; fi
+  w=""
+  if [ "$3" = 0 ]; then w="no answer"
+  else
+    l=$(curl -s --connect-timeout 4 --max-time 8 --resolve "$2:443:$ip" "https://$2/cdn-cgi/trace" 2>/dev/null |
+      awk -F= '$1 == "loc" && $2 ~ /^[A-Z][A-Z]/ && $2 !~ /^XX/ { print substr($2, 1, 2); exit }')
+    [ -n "$l" ] && [ "$l" != "$tl" ] && w="exit country $l, was $tl"
+  fi
+  [ -n "$w" ] || return 0
+  echo "$w" > "$S/revert.$1"; log "$1: the return to $(cat "$S/cur.$1") fails: $w"; rv=1
+}
+need=""; fr=""; rv=""; net=""
 for g in claude gpt; do
   [ -f "$S/cur.$g" ] || continue
   case $g in claude) p=claude.ai ;; gpt) p=chatgpt.com ;; esac
   if alive "$p"; then
+    trial "$g" "$p" 1
     state "$g"; [ "$st" = flaky ] && log "$g: $p answered, not at once (by $(cat "$S/cur.$g"))"
     [ -f "$S/bad.$g" ] && log "$g: $p opens again"
     rm -f "$S/bad.$g"; [ -f "$S/alarm.$g" ] && need=${need:-ok}
@@ -930,7 +1076,16 @@ for g in claude gpt; do
     if frame_ok "$g"; then
       [ -f "$S/frame.$g" ] && { log "$g: artifacts open again"; rm -f "$S/frame.$g"; }
     elif [ ! -f "$S/frame.$g" ] || [ $((now - $(cat "$S/frame.$g"))) -ge $((BACK_MIN * 60)) ]; then fr=1; fi
+  elif ! net_ok; then
+    # ordinary sites do not open either: the internet is down, every path with it; a switch is no use then
+    # (28.11.2026: a short cut of everything moved both groups, ~100 ndmc calls each, on an overloaded router)
+    log "$g: $p does not open by $(cat "$S/cur.$g"), ordinary sites neither: the internet is down, not counted"
+  elif [ "$(cat "$S/cur.$g")" = awg ] && awk -v m="${AWG_BUSY_LOAD:-2}" '{ exit !($1 + 0 > m + 0) }' "${SB_LOADAVG:-/proc/loadavg}" 2>/dev/null; then
+    # AmneziaWG encrypts on the one CPU core: while it downloads, the load goes up to ~3 and answers come late (measured
+    # 28.11.2026: 100% CPU at ~400 KB/s). Slow is not dead: not counted
+    log "$g: $p does not open by awg while the router is busy (load $(awk '{print $1}' "${SB_LOADAVG:-/proc/loadavg}")): not counted"
   else
+    trial "$g" "$p" 0
     state "$g"; b=$(cat "$S/bad.$g" 2>/dev/null); b=$(( ${b:-0} + 1 )); echo "$b" > "$S/bad.$g"
     log "$g: $p does not open by $(cat "$S/cur.$g") ($b)"
     r=$DEAD_RUNS; s=$(cat "$S/since.$g" 2>/dev/null)   # just moved here: one run more before leaving (ai_need_runs)
@@ -938,10 +1093,11 @@ for g in claude gpt; do
     [ "$b" -ge "$r" ] && need=fail
   fi
 done
+[ -n "$rv" ] && need=revert              # a failed return goes back first; a dead path is seen again next minute
 [ -z "$need" ] && [ -n "$fr" ] && need=frame
 if [ -z "$need" ]; then
   if [ "$MODE" != auto ] && [ "${UNTIL:-0}" -gt 0 ] && [ "$now" -ge "$UNTIL" ]; then need=expire
-  elif grep -qx -e zdns -e vpn -e vless "$S"/cur.* 2>/dev/null &&
+  elif grep -qx -e zdns -e vpn -e vless -e awg "$S"/cur.* 2>/dev/null &&
        [ $((now - $(cat "$S/refresh" 2>/dev/null || echo 0))) -ge $((REFRESH_MIN * 60)) ]; then need=refresh
   elif [ "$MODE" = auto ] && [ $((now - $(cat "$S/back" 2>/dev/null || echo 0))) -ge $((BACK_MIN * 60)) ]; then
     for g in claude gpt; do [ -f "$S/cur.$g" ] && [ ! -f "$S/best.$g" ] && need=back; done
@@ -952,4 +1108,5 @@ log "tick $need"
 sh "$APP" ai tick "$need" --plain >> "$LOG" 2>&1
 exit 0
 EOF
+  } | script_subst | sed "s|__XRAYINIT__|$VLESS_INIT|g; s|__FRAME__|$AI_FRAME|g"
 }

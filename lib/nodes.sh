@@ -169,12 +169,15 @@ cand() {
 }
 eligible() { is_own "$1" || nd_quic_ok "$2" || is_extra "$2"; }   # eligible GROUP IP
 # is the internet there at all (ordinary sites that do not depend on the DNS service)
-net_ok() {
-  for u in https://ya.ru https://www.google.com; do
-    c=$(curl -s -o /dev/null --max-time 6 -w '%{http_code}' "$u" 2>/dev/null)
-    [ -n "$c" ] && [ "$c" != 000 ] && return 0
-  done
-  return 1
+net_ok() {   # asked once a run
+  if [ -z "$NET" ]; then
+    NET=no
+    for u in https://ya.ru https://www.google.com; do
+      c=$(curl -s -o /dev/null --max-time 6 -w '%{http_code}' "$u" 2>/dev/null)
+      [ -n "$c" ] && [ "$c" != 000 ] && { NET=yes; break; }
+    done
+  fi
+  [ "$NET" = yes ]
 }
 nodes() {
   { nslookup "$PROBE" 127.0.0.1 2>/dev/null | awk '/^Name:/ {n=1}
@@ -195,6 +198,11 @@ group() {   # group NAME "DOMAINS" (the first domain is measured)
     rm -f "$bad" "$S/$name.dead.sent" "$S/$name.last_scan"; return
   fi
   [ $DRY = 1 ] && echo "$name: current $cur ${ms}ms (dry run: full scan anyway)"
+  # silent, and ordinary sites too: the internet is down, not the node (2026-11-09 for 3 min, 28.11.2026). Not counted,
+  # no scan: dozens of requests into nowhere, and a switch away from a good node
+  if [ "$ms" = 9999 ] && [ $DRY = 0 ] && ! net_ok; then
+    log "$name: $cur does not answer and ordinary sites do not either: the internet is down, no alert, not counted"; return
+  fi
   kind=slow; need=$SLOW_RUNS; [ "$ms" = 9999 ] && { kind=dead; need=$DEAD_RUNS; }
   set -- $(cat "$bad" 2>/dev/null)
   if [ "$1" = "$kind" ]; then n=$(($2 + 1)); else n=1; fi
@@ -256,7 +264,7 @@ group() {   # group NAME "DOMAINS" (the first domain is measured)
     moved=$(echo $moved)
     [ -f "$held" ] && awk -v a="$cur" -v b="$best" '$2 == a { $2 = b } { print }' "$held" > "$held.tmp" && mv "$held.tmp" "$held"
   fi
-  nd_commit
+  ND_SAVE=1   # saved once, after every group (one "system configuration save" a run)
   rm -f "$bad" "$S/$name.dead.sent" "$S/$name.last_scan"
   log "$name: SWITCHED $cur (${ms}ms) -> $best (${bestms}ms)$([ "$moved" -gt 0 ] && echo ", other pins moved: $moved")"
   # ChatGPT's nodes die several times a day (seen on a real router: 4 switches a day): a switch that worked
@@ -264,6 +272,8 @@ group() {   # group NAME "DOMAINS" (the first domain is measured)
   [ "$name" = gpt ] || send "$(svc "$name") ($name): перешёл на более быстрый адрес — $(what "$cur") (${ms} мс) → $(what "$best") (${bestms} мс). Делать ничего не нужно."
 }
 
+# the minute run on an overloaded router: no measuring, no count (--list, --pin, --dry: as asked)
+[ -z "$1" ] && ! calm && exit 0
 nd_load
 XNODES=$(extra_nodes)
 NODES=$( { nodes; for ip in $XNODES; do echo "$ip"; done; } | sort -u)
@@ -311,6 +321,7 @@ for g in $GROUPS; do
   if ai_away "${g%%:*}"; then log "${g%%:*}: the AI reserve holds it ($(ai_held)), skip"; continue; fi
   group "${g%%:*}" "$(echo "${g#*:}" | tr ',' ' ')"
 done
+[ -n "$ND_SAVE" ] && nd_commit
 exit 0
 EOF
   } | script_subst

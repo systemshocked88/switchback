@@ -163,6 +163,7 @@ undo_entry() {
     host)        pf_host_restore "$1" "$2" && ok "закрепление $1 убрано" ;;
     ai)          ai_undo ;;
     vless)       vless_undo ;;
+    awgbin)      awg_undo ;;
     site)        site_undo "$1" "$2" && ok "свой сайт $2 убран" ;;
     ns)          pf_ns_del "$1" "$2" && ok "DNS-сервер $1 для $2 убран" ;;
     conf_line)   run sed -i "/^$2=/d" "$1" && ok "строка $2 убрана из $1" ;;

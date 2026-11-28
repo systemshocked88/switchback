@@ -55,27 +55,67 @@ script_subst() {
       -e "s|__BOT__|$BOT|g" -e "s|__ROOT__|$ROOT|g" -e "s|__OWN__|$OWN_HOOK|g"
 }
 
-# script lock: a lock left by a run killed by a reboot or power cut (older than 15 min) is cleared
+# once_func: one run at a time, for the minute jobs. On one slow core a late run must not pile onto the next:
+# 28.11.2026 the locks went by age only (5-15 min), a slow switch outlived it, the next run took the lock and the
+# first one's EXIT trap then freed the lock of the second: 2 copies of each job, 12 cron processes, 7 ndmc at once.
+# once DIR: 0 = this run holds DIR (its PID inside). A lock whose process is gone (a reboot, a kill) is taken at
+# once; a live one older than 30 min too (its PID may be another process's after a reboot). once_free frees only
+# our own lock (it is also the EXIT trap)
+once_func() {
+cat <<'EOF'
+once() {
+  [ -d "${1%/*}" ] || mkdir -p "${1%/*}"
+  if ! mkdir "$1" 2>/dev/null; then
+    _op=$(cat "$1/pid" 2>/dev/null); _ot=$(cat "$1/t" 2>/dev/null || date -r "$1" +%s 2>/dev/null || echo 0)
+    _oa=$(( $(date +%s) - ${_ot:-0} ))
+    if [ -n "$_op" ]; then kill -0 "$_op" 2>/dev/null && [ "$_oa" -lt 1800 ] && return 1
+    else [ "$_oa" -lt 60 ] && return 1; fi      # no PID yet: its run is between mkdir and the PID; an old one: taken
+    rm -rf "$1"; mkdir "$1" 2>/dev/null || return 1
+  fi
+  echo $$ > "$1/pid"; date +%s > "$1/t"; ONCE=$1
+  trap once_free EXIT
+}
+once_free() { [ -n "$ONCE" ] && [ "$(cat "$ONCE/pid" 2>/dev/null)" = "$$" ] && rm -rf "$ONCE"; ONCE=""; }
+EOF
+}
+
+# calm_func: calm (needs S and log): 0 = the router can judge. The 1-minute load above MAX_LOAD (default 4: one core,
+# 4 processes waiting for it) makes checks fail by themselves: 28.11.2026 load 30, "no handshake/traffic 99998s",
+# nodes 9999 ms, and the switches they caused loaded it more. Then 1 and "router overloaded" in the log (LOAD set);
+# for up to 15 min in a row (a router always that loaded would never switch at all), then 0 again, LOAD still set
+calm_func() {
+cat <<'EOF'
+calm() {
+  LOAD=$(awk '{print $1}' "${SB_LOADAVG:-/proc/loadavg}" 2>/dev/null)
+  if [ -n "$LOAD" ] && awk -v l="$LOAD" -v m="${MAX_LOAD:-4}" 'BEGIN { exit !(l + 0 > m + 0) }'; then
+    [ -f "$S/overload" ] || date +%s > "$S/overload"
+    if [ $(( $(date +%s) - $(cat "$S/overload" 2>/dev/null || echo 0) )) -lt 900 ]; then
+      log "router overloaded (load $LOAD): nothing checked or counted, waiting"; return 1
+    fi
+    log "router overloaded (load $LOAD) for 15 min: checking anyway"; return 0
+  fi
+  [ -f "$S/overload" ] && { rm -f "$S/overload"; log "router load back to normal ($LOAD)"; }
+  LOAD=""; return 0
+}
+EOF
+}
+
+# script lock (wg-failover, claude-nodes): one run at a time (once). A run by hand or by the bot (--pin, --force, ...)
+# waits for the minute run to end: leaving silently there looked like "the command did nothing" (a real router)
 script_lock() {
+once_func
+calm_func
 cat <<'EOF'
 mkdir -p "$S"
 now=$(date +%s)
-if ! mkdir "$S/lock" 2>/dev/null; then
-  t=$(cat "$S/lock/t" 2>/dev/null || date -r "$S/lock" +%s 2>/dev/null || echo 0)   # no stamp: the lock's own time
-  if [ $((now - t)) -gt 900 ]; then rm -rf "$S/lock"; mkdir "$S/lock" || exit 0
-  elif [ -n "$1" ]; then
-    # run by hand or by the bot (--pin, --force, ...): wait for the every-minute run to end. Leaving silently
-    # here looked like "the command did nothing" (seen on a real router)
-    w=0
-    until mkdir "$S/lock" 2>/dev/null; do
-      w=$((w+1)); [ "$w" -gt ${SB_LOCK_WAIT:-90} ] && { echo "занято: идёт плановая проверка, повторите через минуту"; exit 1; }
-      sleep 1
-    done
-  else exit 0
-  fi
+if ! once "$S/lock"; then
+  [ -n "$1" ] || exit 0
+  w=0
+  until once "$S/lock"; do
+    w=$((w+1)); [ "$w" -gt ${SB_LOCK_WAIT:-90} ] && { echo "занято: идёт плановая проверка, повторите через минуту"; exit 1; }
+    sleep 1
+  done
 fi
-echo "$now" > "$S/lock/t"
-trap 'rm -rf "$S/lock"' EXIT
 trap 'exit 1' INT TERM HUP
 # (never in --dry: LOG is /dev/null there, and "mv" over it once turned it into a plain file on a real router)
 [ "$LOG" != /dev/null ] && [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 400 ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
@@ -167,7 +207,24 @@ sos_back() {
   sh __CONF__/app/install.sh vless sos off auto --plain >/dev/null 2>&1
   log "a tunnel works again: Telegram, Meta and VPN sites back from VLESS"
 }
+# Telegram through AmneziaWG (lib/awg.sh, the owner's choice of 28.11.2026): with every tunnel dead, before VLESS and
+# only Telegram (Instagram and the VPN sites keep VLESS). Each minute while dead: the AWG server works, else the next.
+# Back on WireGuard (and AWG down: it costs the one CPU core) as soon as any tunnel answers
+AWGTG=__CONF__/awg.tg
+awg_tg_on() {
+  [ $DRY = 0 ] && [ ! -f "$AWGTG" ] && [ -x "${SB_OPT:-/opt}/sbin/amneziawg-go" ] && [ -x "${SB_OPT:-/opt}/sbin/awgset" ] &&
+    [ -f __CONF__/app/install.sh ] || return 1
+  sh __CONF__/app/install.sh awg tg on --plain >/dev/null 2>&1; [ -f "$AWGTG" ]
+}
+awg_tg_keep() { [ $DRY = 0 ] && [ -f "$AWGTG" ] || return 0; sh __CONF__/app/install.sh awg tg keep --plain >/dev/null 2>&1; }
+awg_tg_back() {
+  [ $DRY = 0 ] && [ -f "$AWGTG" ] || return 0
+  sh __CONF__/app/install.sh awg tg off auto --plain >/dev/null 2>&1
+  log "a tunnel works again: Telegram back from AmneziaWG"
+}
 
+# the minute run on an overloaded router: no check, no count (by hand, --dry, --force, --standby: as asked)
+[ -z "$1" ] && ! calm && exit 0
 fo_load
 ALL=$(fo_routes)                                 # lines: NET MASK TUNNEL KEY
 ACTIVE=$(echo "$ALL" | awk 'NF {print $3}' | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}')
@@ -176,7 +233,15 @@ ROUTES=$(echo "$ALL" | awk -v a="$ACTIVE" '$3 == a')     # only the active tunne
 [ -n "$TUNNELS" ] || TUNNELS=$(fo_tunnels)
 
 AH=$(fo_hs "$ACTIVE")
-[ "$AH" -le "$MAX_HS" ] && ! fo_works "$ACTIVE" && AH=99998     # handshake but no traffic
+# 99997: the router did not answer about the tunnel at all (its ndm busy): not known, so not counted as bad
+if [ "$AH" = 99997 ] && [ -z "$FORCE" ]; then log "$ACTIVE: the router did not tell its handshake: not known, not counted"; exit 0; fi
+# a fresh handshake but no traffic: 28.11.2026 an overloaded router's own request failed ("99998s"), and a minute later
+# "ok again". Overloaded: not known; else one more try a few seconds later before it counts
+if [ "$AH" -le "$MAX_HS" ] && ! fo_works "$ACTIVE"; then
+  if [ -n "$LOAD" ] && [ -z "$FORCE" ]; then log "$ACTIVE: handshake ${AH}s, no traffic while the router is overloaded (load $LOAD): not counted"; exit 0; fi
+  [ -n "$SB_T_NAP" ] || sleep 5
+  fo_works "$ACTIVE" || AH=99998     # handshake but no traffic
+fi
 if [ $DRY = 1 ]; then
   echo "active: $ACTIVE ($(fo_desc "$ACTIVE")) handshake ${AH}s, routes: $(echo "$ROUTES" | wc -l)"
   for t in $TUNNELS; do [ "$t" != "$ACTIVE" ] && echo "  standby $t ($(fo_desc "$t")) handshake $(fo_hs "$t")s"; done
@@ -192,7 +257,7 @@ if [ -n "$FORCE" ]; then
 elif [ "$AH" -le "$MAX_HS" ]; then
   [ -f "$bad" ] && log "$ACTIVE ok again (handshake ${AH}s), was bad $(cat "$bad") runs"
   rm -f "$bad" "$S/last_try"
-  sos_back
+  sos_back; awg_tg_back
   if [ -n "$STANDBY_NOW" ] || { [ "${SB_FO_TIME:-$(date +%H%M)}" = 0500 ] && [ "$(sed -n 's/^date \([^ ]*\).*/\1/p' "$S/standby" 2>/dev/null)" != "$(date +%F)" ]; }; then
     [ $DRY = 1 ] || standby_check
   fi
@@ -200,6 +265,7 @@ elif [ "$AH" -le "$MAX_HS" ]; then
 else
   n=$(( $(cat "$bad" 2>/dev/null || echo 0) + 1 ))
   [ $DRY = 0 ] && echo $n > "$bad"
+  awg_tg_keep                                    # Telegram on AmneziaWG: its server still works (else the next)
   if [ $n -lt "$DEAD_RUNS" ] && [ $DRY = 0 ]; then log "$ACTIVE no handshake/traffic ${AH}s ($n/$DEAD_RUNS, wait)"; exit 0; fi
   if [ -f "$S/last_switch" ] && [ $((now - $(cat "$S/last_switch"))) -lt $((COOLDOWN * 60)) ]; then
     log "$ACTIVE dead but the last switch was less than $COOLDOWN min ago, wait"; exit 0
@@ -219,8 +285,11 @@ else
   if [ -z "$best" ]; then
     echo "$now" > "$S/last_try"
     log "$ACTIVE dead (handshake ${AH}s) and no standby answers"
+    awg_tg_on && log "every tunnel dead: Telegram through AmneziaWG until one answers"
     if [ -f "$SOS" ]; then :
     elif sos_on; then log "every tunnel dead: Telegram, Meta and VPN sites through VLESS until one answers"; touch "$S/nostandby.sent"
+    elif [ -f "$AWGTG" ]; then
+      [ -f "$S/nostandby.sent" ] || { send "✗ Туннель VPN $ACTIVE не отвечает, и ни один запасной тоже. Telegram идёт через AmneziaWG, Instagram сейчас не работает. Что делать: добавьте новый конфиг WireGuard (программа switchback → «WireGuard из файла»). Пробую снова каждые $RETRY мин."; touch "$S/nostandby.sent"; }
     else [ -f "$S/nostandby.sent" ] || { send "✗ Туннель VPN $ACTIVE не отвечает, и ни один запасной тоже. Telegram и Instagram сейчас не работают. Что делать: добавьте новый конфиг WireGuard (программа switchback → «WireGuard из файла»). Пробую снова каждые $RETRY мин."; touch "$S/nostandby.sent"; }
     fi
     exit 0
@@ -232,7 +301,7 @@ echo "$ROUTES" | while read -r net mask from key; do fo_move "$net" "$mask" "$AC
 fo_down "$ACTIVE"
 fo_commit "$ACTIVE" "$best"
 date +%s > "$S/last_switch"; rm -f "$bad" "$S/nostandby.sent" "$S/last_try"
-sos_back
+sos_back; awg_tg_back
 fo_load
 left=$(fo_routes | awk -v a="$ACTIVE" '$3 == a' | wc -l)
 why="handshake ${AH}s"; [ -n "$FORCE" ] && why="by hand"

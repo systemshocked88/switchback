@@ -1,4 +1,4 @@
-// bundle packs the router installer (install.sh, lib/, platforms/, lists/, panel/) into
+// bundle packs the router installer (install.sh, lib/, platforms/, lists/, panel/, scripts/) into
 // app/installer/switchback.tar.gz, which is embedded into switchback.exe.
 // Runs before every build (wails.json preBuildHooks) and via `go generate`.
 package main
@@ -22,7 +22,7 @@ func main() {
 	repo := filepath.Dir(app)
 
 	var files []string
-	for _, pattern := range []string{"install.sh", "uninstall.sh", "lib/*.sh", "platforms/*.sh", "lists/*", "panel/*"} {
+	for _, pattern := range []string{"install.sh", "uninstall.sh", "lib/*.sh", "lib/awg.sha256", "platforms/*.sh", "lists/*", "panel/*", "scripts/*.sh"} {
 		m, _ := filepath.Glob(filepath.Join(repo, filepath.FromSlash(pattern)))
 		files = append(files, m...)
 	}
@@ -62,6 +62,12 @@ func main() {
 		fail(err)
 	}
 	fmt.Printf("bundle: %d files -> %s (%d bytes)\n", len(files), out, buf.Len())
+	// the AmneziaWG programs (app/router.go embeds them): built apart, by tools/awgbuild/build.sh
+	if m, _ := filepath.Glob(filepath.Join(app, "installer", "awg", "switchback-awg-*.tar.gz")); len(m) < 4 {
+		fmt.Println("bundle: ВНИМАНИЕ: нет архивов AmneziaWG (app/installer/awg) — программа выйдет без них; сначала: sh tools/awgbuild/build.sh")
+	} else {
+		fmt.Printf("bundle: AmneziaWG: %d archives\n", len(m))
+	}
 }
 
 // findAppDir walks up from the current folder to the one holding wails.json.

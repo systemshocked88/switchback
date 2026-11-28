@@ -11,6 +11,7 @@ echo "ndmc $*" >> "$SB_OPT/ndmc.log"
 case "$2" in
 "show version") printf '  release: 3.8.7\n  title: 3.8.7\n' ;;
 "show interface Wireguard"*)
+  [ -f "$SB_OPT/ndm-silent" ] && exit 0   # ndm-silent: the busy router says nothing about its tunnels
   i=${2#show interface }
   alive=no; [ "$i" = Wireguard0 ] && alive=yes
   [ -f "$SB_OPT/wg-alive-$i" ] && alive=yes

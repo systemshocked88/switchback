@@ -289,9 +289,9 @@ fo_exists()  { echo "$CFG" | grep -qx "interface $1"; }   # "interface X up" on 
 # routes through a tunnel: "ip route NET MASK WireguardN auto" (host routes print without a mask)
 fo_routes()  { echo "$CFG" | awk '$1=="ip" && $2=="route" && $NF=="auto" && $(NF-1) ~ /^Wireguard[0-9]+$/ {
                  if (NF == 6) print $3, $4, $5, "-"; else print $3, "255.255.255.255", $4, "-" }'; }
-fo_hs() {    # seconds since the last handshake, 99999 if none / tunnel down
+fo_hs() {    # seconds since the last handshake, 99999 if none / tunnel down, 99997 if the router said nothing (busy)
   ndmc -c "show interface $1" 2>/dev/null | awk '/connected:/ {c=$2} /last-handshake:/ {h=$2}
-    END { if (c != "yes" || h == "" || h+0 > 86400) print 99999; else print h+0 }'
+    END { if (NR == 0) print 99997; else if (c != "yes" || h == "" || h+0 > 86400) print 99999; else print h+0 }'
 }
 fo_desc()    { ndmc -c "show interface $1" 2>/dev/null | awk '/description:/ {print $2; exit}'; }
 fo_works() { # a request bound to that tunnel reaches Telegram (a handshake alone proves nothing)
@@ -365,7 +365,10 @@ nd_load()    { CFG=$(ndmc -c 'show running-config'); }
 nd_pinned()  { echo "$CFG" | awk -v h="$1" '$1=="ip" && $2=="host" && $3==h {print $4; exit}'; }
 nd_pins()    { echo "$CFG" | awk '$1=="ip" && $2=="host" {print $3, $4}'; }   # every pin: NAME IP
 nd_quic_ok() { [ "$(echo "$CFG" | awk -v ip="$1" "$QUIC_AWK")" = on ]; }   # a switched-off rule does not count
-nd_pin()     { ndmc -c "no ip host $1" >/dev/null 2>&1; ndmc -c "ip host $1 $2" >/dev/null 2>&1; }
+nd_pin() {   # only a pin that differs is changed (each ndmc call is work for the router's busy ndm)
+  [ "$(nd_pinned "$1")" = "$2" ] && return 0
+  ndmc -c "no ip host $1" >/dev/null 2>&1; ndmc -c "ip host $1 $2" >/dev/null 2>&1
+}
 nd_commit()  { ndmc -c 'system configuration save' >/dev/null 2>&1; }
 EOF
 }

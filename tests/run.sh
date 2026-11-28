@@ -72,6 +72,8 @@ TOKEN=123456789:AAFakeTokenForTestsOnly_abcdefghijklmnop
 export SB_WG_TRIES=1           # the WireGuard traffic check waits 5 s per try: one try in tests
 export SB_T_HOLD=0             # the AI reserve's anti-flap delays: off, except in the checks made for them
 export SB_T_NAP=1              # the pauses between the reserve's tries: none (the same tries in the same order)
+# the router's load (lib/failover.sh calm): calm, not this computer's /proc/loadavg; a check sets its own
+echo '0.20 0.20 0.20 1/50 1' > "$WORK/loadavg"; export SB_LOADAVG=$WORK/loadavg; CALM=$WORK/loadavg
 
 check() {   # check "description" COMMAND...
   d=$1; shift
@@ -106,6 +108,30 @@ PRIV=aFakePrivateKeyForTestsOnly0123456789abcdE=
 botmsg() { n=0; out='{"ok":true,"result":['; for m; do n=$((n+1)); [ $n -gt 1 ] && out="$out,"; out="$out{\"update_id\":$((100+n)),\"message\":{\"chat\":{\"id\":-100},\"text\":\"$m\"}}"; done; printf '%s]}\n' "$out" > "$K/updates"; }
 bot1() { : > "$K/curl.log"; SB_OPT=$K SB_BOT_ONCE=1 SB_TEST=1 SB_PLATFORM=keenetic SB_MEMINFO="$K/meminfo-ok" "$SH" "$K/etc/cron.1min/sb-bot" > /dev/null 2>&1; }
 botdoc() { printf '{"ok":true,"result":[{"update_id":301,"message":{"chat":{"id":-100},"document":{"file_name":"%s","mime_type":"x","thumbnail":{"file_id":"THUMB","file_unique_id":"T1","width":90},"file_id":"F1","file_unique_id":"U1","file_size":300}}}]}\n' "$1" > "$K/updates"; }
+
+# awg_ready_k: the fake Keenetic $K has AmneziaWG (the programs, a working server of the last check) and a fake
+# scripts/awg.sh (SB_T_AWGSH, it only keeps the users and logs to awg.log): awg-fail = no server comes up,
+# awg-dead = the server up now does not answer (the next "use" brings "slow"), awg-cur = "NAME COUNTRY" up now
+awg_ready_k() {
+  mkdir -p "$K/etc/switchback/awg/check" "$K/sbin"
+  printf '#!/bin/sh\nexit 0\n' > "$K/sbin/amneziawg-go"; cp "$K/sbin/amneziawg-go" "$K/sbin/awgset"
+  echo "ok fast 25 400" > "$K/etc/switchback/awg/check.result"
+  cat > "$K/awgfake" <<'EOF'
+#!/bin/sh
+D=$SB_OPT; U=$D/etc/switchback/awg/awg0.users; echo "awg $*" >> "$D/awg.log"
+case $1 in
+  use) [ -f "$D/awg-fail" ] && { echo "awg: ни один сервер не заработал: fast"; exit 1; }
+       if [ -f "$D/awg-dead" ]; then rm -f "$D/awg-dead"; echo "slow NL" > "$D/awg-cur"; fi
+       u=$2; shift 2; { awk -v u="$u" '$1 != u' "$U" 2>/dev/null; for n; do echo "$u $n"; done; } > "$U.n"; mv "$U.n" "$U"
+       [ -f "$D/awg-cur" ] || echo "fast NL" > "$D/awg-cur"; cat "$D/awg-cur" ;;
+  drop) awk -v u="$2" '$1 != u' "$U" > "$U.n" 2>/dev/null; mv "$U.n" "$U"; [ -s "$U" ] || rm -f "$U" "$D/awg-cur" ;;
+  ok) [ -f "$D/awg-cur" ] && [ ! -f "$D/awg-dead" ] ;;
+  cur) [ -f "$D/awg-cur" ] && cat "$D/awg-cur" ;;
+esac
+EOF
+  chmod +x "$K/sbin/"* "$K/awgfake"; export SB_T_AWGSH=$K/awgfake
+}
+awg_gone_k() { rm -f "$K/sbin/amneziawg-go" "$K/sbin/awgset"; unset SB_T_AWGSH; }
 
 # ---------- doctor with progress events ---------- [install]
 keenetic doctor
@@ -341,6 +367,38 @@ fo() { SB_OPT=$K "$SH" "$FO" "$@" > "$K/fo.out" 2>&1; }
 # active (Wireguard0) is fine: nothing happens
 : > "$K/ndmc.log"; fo
 check "healthy: no changes"    equal x "$(grep -cv ' show ' "$K/ndmc.log")" 0
+# 28.11.2026: an overloaded router (load 30) saw "no handshake/traffic 99998s" and "ok again" a minute later
+# a fresh handshake, Telegram fails once: one more try, not counted
+touch "$K/tg-flaky"; fo
+check "one failed try: not counted" missing x "$K/var/wg-failover/bad"
+# the router overloaded: the tunnel is not judged at all
+echo '9.80 6.00 3.00 2/120 999' > "$K/loadavg"; export SB_LOADAVG=$K/loadavg
+touch "$K/wg-dead-Wireguard0" "$K/wg-alive-Wireguard1"; : > "$K/ndmc.log"; fo
+check "overloaded: not judged" missing x "$K/var/wg-failover/bad"
+check "overloaded: no switch"  hasnt x "$K/ndmc.log" "ip route"
+check "overloaded: logged"     has x "$K/var/wg-failover/log" "router overloaded (load 9.80)"
+# overloaded for 15 min: judged again, but a fresh handshake without traffic is "not known" while it lasts
+rm -f "$K/wg-dead-Wireguard0"; echo 1 > "$K/var/wg-failover/overload"; touch "$K/tg-down"; fo
+check "long overload: no traffic not counted" missing x "$K/var/wg-failover/bad"
+check "long overload: logged"  has x "$K/var/wg-failover/log" "no traffic while the router is overloaded (load 9.80): not counted"
+export SB_LOADAVG=$CALM; rm -f "$K/loadavg" "$K/tg-down"; fo
+check "load normal: said so"   has x "$K/var/wg-failover/log" "router load back to normal"
+check "load normal: mark gone" missing x "$K/var/wg-failover/overload"
+# the router says nothing about the tunnel (ndm busy): "not known", not "dead"
+touch "$K/ndm-silent" "$K/wg-dead-Wireguard0"; fo
+check "silent router: not counted" missing x "$K/var/wg-failover/bad"
+check "silent router: logged"  has x "$K/var/wg-failover/log" "did not tell its handshake: not known"
+rm -f "$K/ndm-silent" "$K/wg-dead-Wireguard0" "$K/wg-alive-Wireguard1"
+# one run at a time: a live run's lock (its PID) -> this run leaves, the lock stays its own
+mkdir -p "$K/var/wg-failover/lock"; echo $$ > "$K/var/wg-failover/lock/pid"; date +%s > "$K/var/wg-failover/lock/t"
+touch "$K/wg-dead-Wireguard0"; fo
+check "live run: no second copy" missing x "$K/var/wg-failover/bad"
+check "live run: its lock kept" equal x "$(cat "$K/var/wg-failover/lock/pid")" "$$"
+# its process is gone (killed, a reboot): the lock is taken at once, freed at the end
+echo 999999 > "$K/var/wg-failover/lock/pid"; sed -i 's/^DEAD_RUNS=.*/DEAD_RUNS=3/' "$K/etc/switchback/failover.conf"; fo
+check "dead run's lock taken"  equal x "$(cat "$K/var/wg-failover/bad")" 1
+check "and freed at the end"   missing x "$K/var/wg-failover/lock"
+sed -i 's/^DEAD_RUNS=.*/DEAD_RUNS=1/' "$K/etc/switchback/failover.conf"; rm -f "$K/var/wg-failover/bad" "$K/wg-dead-Wireguard0"
 # active dies, the standby answers: routes move to it, the old one goes down
 touch "$K/wg-dead-Wireguard0" "$K/wg-alive-Wireguard1"; : > "$K/ndmc.log"; fo
 check "switched"               has x "$K/ndmc.log" "ip route 91.108.56.0 255.255.252.0 Wireguard1 auto"
@@ -495,9 +553,16 @@ ip host claude.ai 10.0.0.1
 ip host claudeusercontent.com 10.0.0.1
 EOF
 sed -i 's/^SLOW_RUNS=.*/SLOW_RUNS=1/' "$K/etc/switchback/nodes.conf"
+# the router overloaded (28.11.2026: load 30, nodes measured 9999 ms): nothing measured, nothing switched
+echo '7.10 5.00 2.00 3/90 77' > "$K/loadavg"; export SB_LOADAVG=$K/loadavg
+: > "$K/ndmc.log"; : > "$K/curl.log"; nd; export SB_LOADAVG=$CALM; rm -f "$K/loadavg"
+check "overloaded: nothing measured" hasnt x "$K/curl.log" "10.0.0"
+check "overloaded: no switch"  hasnt x "$K/ndmc.log" "ip host"
+check "overloaded: logged"     has x "$K/var/claude-nodes/log" "router overloaded (load 7.10)"
 : > "$K/ndmc.log"; nd
 check "slow node replaced"     has x "$K/ndmc.log" "ip host claude.ai 10.0.0.2"
 check "switch logged"          has x "$K/var/claude-nodes/log" "web: SWITCHED 10.0.0.1"
+check "switch: one save"       equal x "$(grep -c 'system configuration save' "$K/ndmc.log")" 1
 # the AI reserve holds Claude (lib/ai.sh): the auto-switch leaves its groups alone, /node refuses
 touch "$K/etc/switchback/ai.conf"; mkdir -p "$K/var/ai-path"; echo zdns > "$K/var/ai-path/cur.claude"
 : > "$K/ndmc.log"; nd
@@ -1374,7 +1439,7 @@ botdoc "photo.jpg"; bot1
 check "file: other kind refused" has x "$K/curl.log" "Этот файл мне не подходит"
 botdoc "nl.conf"; bot1
 check "file: its own id asked"   has x "$K/curl.log" "file_id=F1"
-check "file: kept for later"     exists x "$K/var/sb-bot/wg-in/1.conf"
+check "file: kept for later"     exists x "$K/var/sb-bot/wg-in/1-nl.conf"
 check "file: check button"       has x "$K/curl.log" '"callback_data":"wgb go"'
 check "file: key not in the log" hasnt x "$K/var/sb-bot/log" "$PRIV"
 export SB_WG_SLEEP=0; botmsg "/wgb go" "yes"; bot1; unset SB_WG_SLEEP
@@ -1386,6 +1451,37 @@ check "file: none left waiting"  missing x "$K/var/sb-bot/wg-in"
 check "file: not running"        missing x "$K/etc/switchback/wgb.running"
 botdoc "de.zip"; bot1; botmsg "/wgb drop"; bot1
 check "file: drop wipes"         missing x "$K/var/sb-bot/wg-in"
+# AmneziaWG configs (Jc, H1... lines) among the files: their own check (scripts/awg-check.sh, a stub here), not wg-batch
+printf '#!/bin/sh
+echo "awgc $*" >> "$SB_OPT/awgc.log"
+printf "OK    srv_one  25 мс  400 КБ/с\nРаботают 1 из 1\n"
+' > "$K/awgc"; export SB_T_AWGC=$K/awgc
+printf '[Interface]
+PrivateKey = %s
+Address = 10.8.0.2/32
+Jc = 4
+H1 = 1-2
+[Peer]
+PublicKey = SERVERpubKEYforTESTSonly0123456789abcdefgh=
+Endpoint = 203.0.113.51:51820
+' "$PRIV" > "$K/tg-file"
+mkdir -p "$K/etc/switchback/awg/check"; echo old > "$K/etc/switchback/awg/check/old.conf"
+botdoc "srv one.conf"; bot1
+check "awg file: kept with its name" exists x "$K/var/sb-bot/wg-in/1-srv_one.conf"
+botmsg "/wgb go" "yes"; bot1
+check "awg file: in the AWG folder" exists x "$K/etc/switchback/awg/check/srv_one.conf"
+check "awg file: the old ones replaced" missing x "$K/etc/switchback/awg/check/old.conf"
+check "awg file: that folder checked" has x "$K/awgc.log" "awgc $K/etc/switchback/awg/check"
+check "awg file: report sent"     has x "$K/curl.log" "OK    srv_one  25 мс"
+check "awg file: not wg-batch"    hasnt x "$K/curl.log" "Итог: проверено"
+check "awg file: key not in chat" hasnt x "$K/curl.log" "$PRIV"
+check "awg file: job wiped"       missing x "$K/var/sb-bot/wg-job"
+botmsg "/awg"; bot1
+check "awg: checked again"        has x "$K/curl.log" "Проверяю серверы AmneziaWG"
+check "awg: its report"           has x "$K/curl.log" "Работают 1 из 1"
+rm -f "$K"/etc/switchback/awg/check/*.conf; botmsg "/awg"; bot1
+check "awg: none -> asks for files" has x "$K/curl.log" "Серверов AmneziaWG нет"
+unset SB_T_AWGC
 # update: scripts rewritten from the new text, settings kept
 # watchdog: a broken /dev/null (here a stand-in file) is noticed and reported
 check "watchdog checks /dev/null" has x "$K/etc/cron.5mins/watchdog" "devnull"
@@ -1909,6 +2005,30 @@ aj() { SB_OPT=$K SB_TEST=1 SB_PLATFORM=keenetic "$SH" "$J" > "$K/aj.out" 2>&1; }
 date +%s > "$AI/refresh"; date +%s > "$AI/back"
 : > "$K/ndmc.log"; aj
 check "ai: alive: nothing done"     hasnt x "$K/ndmc.log" "ip host"
+# 28.11.2026: load 30 on one core, false failures, switches of ~100 ndmc calls that loaded it more
+# the router overloaded: nothing asked, nothing counted
+touch "$K/node-dead-10.0.0.5"; echo '9.30 6.00 3.00 2/120 999' > "$K/loadavg"; export SB_LOADAVG=$K/loadavg
+: > "$K/curl.log"; aj; aj; export SB_LOADAVG=$CALM; rm -f "$K/loadavg"
+check "ai: overloaded: nothing asked" hasnt x "$K/curl.log" "claude.ai"
+check "ai: overloaded: not counted" missing x "$AI/bad.claude"
+check "ai: overloaded: logged"     has x "$AI/log" "router overloaded (load 9.30)"
+# the internet is down (ordinary sites neither): not counted, no switch
+touch "$K/net-down"; : > "$K/ndmc.log"; aj; aj
+check "ai: internet down: not counted" missing x "$AI/bad.claude"
+check "ai: internet down: no switch" equal x "$(cat "$AI/cur.claude")" dns
+check "ai: internet down: logged"  has x "$AI/log" "ordinary sites neither: the internet is down, not counted"
+rm -f "$K/net-down"
+# copies do not pile up: a live run's lock (its PID) -> this run leaves; a dead run's lock -> taken at once
+mkdir -p "$AI/job"; echo $$ > "$AI/job/pid"; date +%s > "$AI/job/t"; aj
+check "ai: a live run: no second copy" missing x "$AI/bad.claude"
+check "ai: its lock kept"          equal x "$(cat "$AI/job/pid")" "$$"
+echo 999999 > "$AI/job/pid"; aj
+check "ai: a dead run's lock taken" equal x "$(cat "$AI/bad.claude" 2>/dev/null)" 1
+check "ai: and freed at the end"   missing x "$AI/job"
+# a switch that died (its lock "busy" with a gone PID) does not stop the job
+rm -f "$K/node-dead-10.0.0.5" "$AI/bad.claude"
+mkdir -p "$AI/busy"; echo 999999 > "$AI/busy/pid"; aj
+check "ai: a dead switch's lock goes" missing x "$AI/busy"
 # a slow node: the answer at once, the whole page too late (20.11.2026): the job judges by the answer
 touch "$K/node-slowbody-10.0.0.5"; aj; aj
 check "ai: slow node: still alive"  missing x "$AI/bad.claude"
@@ -1917,8 +2037,9 @@ rm -f "$K/node-slowbody-10.0.0.5"
 # GeoHide dies: two dead runs, then Zapret DNS
 touch "$K/node-dead-10.0.0.5"; aj
 check "ai: one dead run: waits"     equal x "$(cat "$AI/bad.claude")" 1
-: > "$K/curl.log"; aj
+: > "$K/curl.log"; : > "$K/ndmc.log"; aj
 check "ai: Claude moved to Zapret DNS" equal x "$(cat "$AI/cur.claude")" zdns
+check "ai: a switch saves once"     equal x "$(grep -c 'system configuration save' "$K/ndmc.log")" 1
 check "ai: Claude pinned"           has x "$K/ndmc.log" "ip host claude.ai 161.104.89.59"
 check "ai: every Claude name"       equal x "$(grep -c '^ndmc -c ip host .* 161.104.89.59$' "$K/ndmc.log")" "$NC"
 export SB_T_AI_FEW=1            # from here a switch pins a few names: ~100 pins are 20-40 s of processes on Windows
@@ -1958,6 +2079,7 @@ check "ai: the next name is its own" has x "$K/ndmc.log" "ip host a-api.anthropi
 check "ai: the last name too"       has x "$K/ndmc.log" "ip host www.claudeusercontent.com 160.79.104.10"
 rm -f "$K/vpn-none-api.anthropic.com"
 check "ai: Claude through VPN"      equal x "$(cat "$AI/cur.claude")" vpn
+check "ai: VPN: routes and pins, one save" equal x "$(grep -c 'system configuration save' "$K/ndmc.log")" 1
 check "ai: real address pinned"     has x "$K/ndmc.log" "ip host claude.ai 160.79.104.10"
 check "ai: plain DNS 1.1.1.1 asked"  has x "$K/nslookup.log" "nslookup claude.ai 1.1.1.1"
 check "ai: no DoH bound to the tunnel" hasnt x "$K/curl.log" "1.1.1.1/dns-query"
@@ -2065,6 +2187,51 @@ check "ai back: after the hold: returns" differ x "$(cat "$AI/cur.claude")" vles
 sb_k ai via zdns; touch "$K/node-dead-$P"; aj; aj; aj
 check "ai by hand: stays on a dead path" equal x "$(cat "$AI/cur.claude")" zdns
 rm -f "$K/node-dead-$P" "$AI/bad.claude" "$K/dns-claude.ai"; sb_k ai auto
+# the way back keeps the exit country (21.11.2026 22:20: VPN in NL -> a node in the US answered, everything stood still)
+rb() { echo vless > "$AI/cur.claude"; rm -f "$AI/best.claude" "$AI/fell.claude" "$AI/trial.claude" "$AI/revert.claude"; : > "$K/curl.log"; : > "$K/var/log/switchback.log"; }
+echo NL > "$K/loc-vless"; echo US > "$K/loc-default"; rb; sb_k ai tick back
+check "ai country: another one: stays"   equal x "$(cat "$AI/cur.claude")" vless
+check "ai country: another one: logged"  has x "$K/var/log/switchback.log" "goes out in US, vless in NL: not taken"
+check "ai country: another one: no spam" hasnt x "$K/curl.log" "sendMessage"
+rm -f "$K/loc-default"; touch "$K/trace-none"; rb; sb_k ai tick back
+check "ai country: unknown: stays"       equal x "$(cat "$AI/cur.claude")" vless
+check "ai country: unknown: logged"      has x "$K/var/log/switchback.log" "is not known"
+check "ai country: unknown: no spam"     hasnt x "$K/curl.log" "sendMessage"
+touch "$K/all-403"; rb; sb_k ai tick back
+check "ai country: 403 proves nothing"   equal x "$(cat "$AI/cur.claude")" vless
+rm -f "$K/trace-none"; rb; sb_k ai tick back
+check "ai country: 403 with the same country: back" differ x "$(cat "$AI/cur.claude")" vless
+rm -f "$K/all-403"; rb; sb_k ai tick back
+check "ai country: the same: back"       differ x "$(cat "$AI/cur.claude")" vless
+check "ai country: the return is on trial" has x "$AI/trial.claude" "vless NL "
+# after a return: no answer or another country -> back at once, the fallen path waits; an unknown country is no failure
+P=10.0.0.79; echo $P > "$K/dns-claude.ai"; date +%s > "$AI/refresh"; date +%s > "$AI/back"
+rt() { echo dns > "$AI/cur.claude"; echo 1 > "$AI/since.claude"; rm -f "$AI/bad.claude" "$AI/fell.claude" "$AI/revert.claude"; echo "zdns NL $(date +%s)" > "$AI/trial.claude"; date +%s > "$AI/refresh"; date +%s > "$AI/back"; }
+rt; touch "$K/node-dead-$P"; aj
+check "ai trial: no answer: back in one run" equal x "$(cat "$AI/cur.claude")" zdns
+check "ai trial: no answer: the path waits"  has x "$AI/fell.claude" "dns "
+check "ai trial: finished"                   missing x "$AI/trial.claude"
+rm -f "$K/node-dead-$P"; rt; echo US > "$K/loc-$P"; aj
+check "ai trial: another country: back"      equal x "$(cat "$AI/cur.claude")" zdns
+check "ai trial: another country: logged"    has x "$AI/log" "exit country US, was NL"
+rm -f "$K/loc-$P"; rt; touch "$K/trace-none"; aj
+check "ai trial: unknown country: stays"     equal x "$(cat "$AI/cur.claude")" dns
+check "ai trial: unknown country: still on trial" exists x "$AI/trial.claude"
+rm -f "$K/trace-none"; rt; echo "zdns NL 1" > "$AI/trial.claude"; aj
+check "ai trial: after 15 minutes it holds"  missing x "$AI/trial.claude"
+check "ai trial: held: stays"                equal x "$(cat "$AI/cur.claude")" dns
+# a real death may change the country: access first; said in the log and the status
+rt; rm -f "$AI/trial.claude"; echo NL > "$AI/loc.claude"; echo US > "$K/loc-default"; touch "$K/node-dead-$P"; aj; aj
+check "ai death, another country: moved"     differ x "$(cat "$AI/cur.claude")" dns
+check "ai death, another country: logged"    has x "$K/var/log/switchback.log" "exit country changed: NL -> US"
+sb_k ai status
+check "ai death, another country: status"    has x "$K/out" "страна выхода US (сменилась, была NL)"
+rm -f "$K/node-dead-$P" "$K/loc-default" "$K/loc-vless" "$AI/bad.claude"
+# the owner's choice ends a trial and is not judged by the country
+rt; echo US > "$K/loc-default"; sb_k ai via zdns
+check "ai by hand: the country does not stop it" equal x "$(cat "$AI/cur.claude")" zdns
+check "ai by hand: ends the trial"           missing x "$AI/trial.claude"
+rm -f "$K/loc-default" "$K/dns-claude.ai" "$AI/loc.claude"; sb_k ai auto
 # a test by the tunnel skips the redirect into Xray (the real cause of 000 through nwg2, 21.11.2026)
 # by the tunnel's address: the router's curl ignores --local-port together with a device name
 echo 10.0.0.78 > "$K/vpn-ip"; touch "$K/ip-src"; : > "$K/curl.log"; sb_k ai via vpn
@@ -2086,6 +2253,7 @@ check "ai on again: job"            exists x "$J"
 # version's pin of the probe name goes too
 echo vpn > "$AI/cur.claude"; rm -f "$AI/best.claude"; echo 0 > "$AI/back"; touch "$K/node-dead-10.0.0.5"
 printf 'claude.ai 10.0.0.5\nclaudeusercontent.com 10.0.0.5\napi.anthropic.com -\nclaude.com -\n' > "$AI/pinned"
+echo 10.0.0.250 > "$K/dns-claude.ai"   # the address the working path has now: its exit country is asked through it
 unset SB_T_AI_FEW               # the whole list comes back: every name, and the journal empties
 echo 10.0.0.7 > "$K/dns-claude.com"; touch "$K/node-slowbody-10.0.0.7"; : > "$K/ndmc.log"; sb_k ai tick back
 check "ai node moved: back on its DNS service" equal x "$(cat "$AI/cur.claude")" dns
@@ -2806,6 +2974,18 @@ rm -f "$K/var/wg-failover/last_try"; fo
 check "vsos no: not again while dead" hasnt x "$VI" "sos:"
 rm -f "$K/wg-dead-Wireguard0"; fo
 check "vsos no: forgotten once a tunnel works" missing x "$K/etc/switchback/vless.sos.no"
+# AmneziaWG carries Telegram (stage 3): VLESS gets only Meta and the sites; AWG dead -> Telegram to VLESS too
+awg_ready_k; touch "$K/wg-dead-Wireguard0"; rm -f "$K/var/wg-failover/last_try" "$K/var/wg-failover/last_switch" "$K/var/wg-failover/nostandby.sent"
+: > "$K/curl.log"; fo
+check "vsos+awg: Meta to VLESS"      has x "$VI" "sos:instagram"
+check "vsos+awg: Telegram not"       hasnt x "$VI" "sos:telegram"
+check "vsos+awg: Telegram on AWG"    exists x "$K/etc/switchback/awg.tg"
+check "vsos+awg: told without Telegram" has x "$K/curl.log" "Временно пустил через VLESS Instagram"
+touch "$K/awg-dead" "$K/awg-fail"; fo
+check "vsos+awg dead: Telegram to VLESS" has x "$VI" "91.108.56.0/22 sos:telegram"
+rm -f "$K/wg-dead-Wireguard0" "$K/awg-dead" "$K/awg-fail"; fo
+check "vsos+awg back: out of VLESS"  hasnt x "$VI" "sos:"
+awg_gone_k
 # off and uninstall take it all
 touch "$K/wg-dead-Wireguard0"; rm -f "$K/var/wg-failover/last_try" "$K/var/wg-failover/last_switch" "$K/var/wg-failover/nostandby.sent"; fo
 check "vsos: on before off"          exists x "$K/etc/switchback/vless.sos"
@@ -2902,6 +3082,338 @@ check "vsub empty pool: not Xray"    hasnt x "$K/gw/out" "Xray не принял
 check "vsub empty pool: failed"      has x "$K/gw/out" "rc=1"
 check "vsub empty pool: its shape logged" has x "$K/gw/log" "the pool has no key to parse: lines 2, fields 4/4, vless:// last 0"
 unset SB_XRAY_WAIT SB_IPT SB_IPSET VSUB_SHUFFLE
+
+# ---------- AmneziaWG trial (scripts/awg.sh): only the given IPs through awg0, Keenetic's rules untouched ---------- [awg]
+# fake /opt with stubs of ip, iptables, amneziawg-go, awgset; a fake /proc; kill only logs (no real process is touched)
+awg_fake() {
+  CASE=$1; A=$WORK/$1; rm -rf "$A"; mkdir -p "$A/bin" "$A/sbin" "$A/etc/switchback/awg" "$A/run" "$A/proc/4242"
+  printf '0:\tfrom all lookup local\n150:\tfrom 192.168.1.50 lookup 109\n164:\tfrom all fwmark 0xffffd00 lookup 42\n32766:\tfrom all lookup main\n' > "$A/rules"
+  printf 'amneziawg-go\000awg0\000' > "$A/proc/4242/cmdline"; printf 'Name:\tamneziawg-go\nVmHWM:\t  9000 kB\nVmRSS:\t  8000 kB\n' > "$A/proc/4242/status"
+  echo 0 > "$A/set-rc"
+  printf '[Interface]\nPrivateKey = %s\n' "$PRIV" > "$A/etc/switchback/awg/awg0.conf"
+  cat > "$A/bin/ip" <<'EOF'
+#!/bin/sh
+D=$SB_OPT; echo "ip $*" >> "$D/ip.log"
+case "$*" in
+  "link show "*) [ -f "$D/link-$3" ] ;;
+  "link del "*) rm -f "$D/link-$3" ;;
+  "route show table "*) cat "$D/route-$4" 2>/dev/null ;;
+  "route add default dev "*) echo "default dev $5" >> "$D/route-$7" ;;
+  "route flush table "*) rm -f "$D/route-$4" ;;
+  "rule show") cat "$D/rules" ;;
+  "rule add to "*) printf '%s:\tfrom all to %s lookup %s\n' "$8" "${4%/32}" "$6" >> "$D/rules" ;;
+  "rule del to "*) awk -v t="from all to ${4%/32} lookup $6" 'index($0, t) == 0' "$D/rules" > "$D/r.new"; mv "$D/r.new" "$D/rules" ;;
+  "rule del lookup "*) awk -v t=" lookup $4" 'done || substr($0, length($0) - length(t) + 1) != t { print; next } { done = 1 }' "$D/rules" > "$D/r.new"; mv "$D/r.new" "$D/rules" ;;
+esac
+EOF
+  printf '#!/bin/sh\necho "iptables $*" >> "$SB_OPT/ip.log"\ncase " $* " in *" -C "*|*" -D "*) exit 1 ;; esac\n' > "$A/bin/iptables"
+  printf '#!/bin/sh\necho "amneziawg-go $* LOG_LEVEL=$LOG_LEVEL" >> "$SB_OPT/ip.log"\ntouch "$SB_OPT/link-$1" "$AWG_SOCK_DIR/$1.sock"\n' > "$A/sbin/amneziawg-go"
+  # the batch check's servers by config name: bad-NAME refused, nohs-NAME no handshake, dead-NAME nothing opens
+  cat > "$A/sbin/awgset" <<'EOF'
+#!/bin/sh
+D=$SB_OPT; echo "awgset $1 $2" >> "$D/ip.log"
+case $1 in
+  addr) echo "10.8.1.2/32 1376" ;;
+  set) c=$(basename "$3" .conf); echo "$c" > "$D/cur"; [ -f "$D/bad-$c" ] && exit 1; exit $(cat "$D/set-rc") ;;
+  show) c=$(cat "$D/cur" 2>/dev/null); if [ -f "$D/nohs-$c" ]; then echo "peer 1 handshake -1 rx 0 tx 0"; else echo "peer 1 handshake 5 rx 10 tx 20"; fi ;;
+esac
+EOF
+  cat > "$A/bin/curl" <<'EOF'
+#!/bin/sh
+D=$SB_OPT; echo "curl $*" >> "$D/curl.log"; c=$(cat "$D/cur" 2>/dev/null)
+case "$*" in
+  *__down*) [ -f "$D/dead-$c" ] && printf 0 || printf 524288 ;;
+  *" -w "*) [ -f "$D/dead-$c" ] && printf '000 0.000' || printf '200 0.085' ;;
+  *cdn-cgi/trace*) [ -f "$D/dead-$c" ] && exit 7; printf 'fl=1\nloc=%s\n' "$(cat "$D/loc-$c" 2>/dev/null || echo NL)" ;;   # loc-NAME: its country
+esac
+EOF
+  printf '#!/bin/sh\nprintf "Server:\\t\\t127.0.0.1\\nAddress:\\t127.0.0.1:53\\n\\nName:\\t%%s\\nAddress: 104.16.1.1\\n" "$1"\n' > "$A/bin/nslookup"
+  printf '#!/bin/sh\necho "kill $*" >> "$SB_OPT/ip.log"\n' > "$A/bin/fakekill"
+  chmod +x "$A/bin/"* "$A/sbin/"*
+}
+awg_sh() { SB_OPT=$A SB_PROC=$A/proc SB_TUN=/dev/null SB_KILL=$A/bin/fakekill AWG_SOCK_DIR=$A/run SB_T_AWG_WAIT=0 SB_T_AWG_HS=0 SB_NDM_HOOKS=$A/ndm SB_LOADAVG=$CALM \
+  "$SH" "$SRC/scripts/awg.sh" "$@" > "$A/out" 2>&1; RC=$?; }
+awg_fake awg-up
+cp "$A/rules" "$A/rules.before"
+awg_sh up 198.51.100.10 203.0.113.20
+check "up: exit 0"               equal x "$RC" 0
+check "up: started quietly"      has x "$A/ip.log" "amneziawg-go awg0 LOG_LEVEL=error"
+check "up: config through awgset" has x "$A/ip.log" "awgset set awg0"
+check "up: MTU at most 1200"    has x "$A/ip.log" "ip link set awg0 mtu 1200 up"
+check "up: own table"            has x "$A/ip.log" "ip route add default dev awg0 table 230"
+check "up: rule per IP"          has x "$A/rules" "from all to 203.0.113.20 lookup 230"
+check "up: replies let in"       has x "$A/ip.log" "iptables -w -t filter -I INPUT -i awg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+check "up: main table untouched" hasnt x "$A/ip.log" "table main"
+check "up: no WireguardN"        hasnt x "$A/ip.log" "Wireguard"
+check "up: no key printed"       hasnt x "$A/out" "$PRIV"
+awg_sh status
+check "status: numbers"          has x "$A/out" "peer 1 handshake 5 rx 10 tx 20"
+check "status: memory of pid"    has x "$A/out" "pid 4242 VmHWM: 9000 kB VmRSS: 8000 kB"
+check "status: the IPs"          has x "$A/out" "198.51.100.10 203.0.113.20"
+awg_sh up 198.51.100.10
+check "up twice: refused"        equal x "$RC" 1
+awg_sh down
+check "down: exit 0"             equal x "$RC" 0
+check "down: Keenetic rules back as they were" equal x "$(cat "$A/rules.before")" "$(cat "$A/rules")"
+check "down: table gone"         missing x "$A/route-230"
+check "down: interface gone"     missing x "$A/link-awg0"
+check "down: socket gone"        missing x "$A/run/awg0.sock"
+check "down: firewall rule gone" has x "$A/ip.log" "iptables -w -t filter -D INPUT -i awg0"
+check "down: process stopped"    has x "$A/ip.log" "kill 4242"
+check "down: never a bare flush" hasnt x "$A/ip.log" "rule flush"
+
+# ---------- AmneziaWG trial: refusals, and a config amneziawg-go refuses leaves nothing behind ---------- [awg]
+awg_fake awg-bad
+awg_sh up
+check "no IP: refused"           equal x "$RC" 1
+awg_sh up 1.2.3
+check "bad IP: refused"          has x "$A/out" "не адрес IPv4: 1.2.3"
+awg_sh up 300.1.1.1
+check "IP over 255: refused"     equal x "$RC" 1
+echo "default dev wg9" > "$A/route-230"
+awg_sh up 1.2.3.4
+check "table taken: refused"     has x "$A/out" "таблица 230 занята"
+rm "$A/route-230"; rm "$A/etc/switchback/awg/awg0.conf"
+awg_sh up 1.2.3.4
+check "no config: refused"       has x "$A/out" "нет конфига"
+check "no config: nothing run"   hasnt x "$A/ip.log" "amneziawg-go"
+awg_fake awg-refused
+echo 1 > "$A/set-rc"; cp "$A/rules" "$A/rules.before"
+awg_sh up 1.2.3.4
+check "refused config: exit 1"   equal x "$RC" 1
+check "refused config: said"     has x "$A/out" "не принял конфиг"
+check "refused config: cleaned"  missing x "$A/link-awg0"
+check "refused config: rules as before" equal x "$(cat "$A/rules.before")" "$(cat "$A/rules")"
+
+# ---------- AmneziaWG batch check (scripts/awg-check.sh): each config of a folder in turn, only names and numbers ---------- [awg]
+awgc_sh() { SB_OPT=$A SB_PROC=$A/proc SB_TUN=/dev/null SB_KILL=$A/bin/fakekill AWG_SOCK_DIR=$A/run SB_T_AWG_WAIT=0 SB_T_AWGC_HS=0 \
+  SB_TMP=$A "$SH" "$SRC/scripts/awg-check.sh" "$@" > "$A/out" 2>&1; RC=$?; }
+awg_fake awg-check
+C=$A/etc/switchback/awg/check; mkdir -p "$C"
+for n in fast nohs dead "bad one"; do printf '[Interface]\nPrivateKey = %s\n' "$PRIV" > "$C/$n.conf"; done
+echo "not a config" > "$C/readme.txt"
+touch "$A/nohs-nohs" "$A/dead-dead" "$A/bad-bad one" "$A/link-awg0"   # and a trial awg0 that is up
+cp "$A/rules" "$A/rules.before"
+awgc_sh
+check "check: exit 0"            equal x "$RC" 0
+check "check: a working one"     has x "$A/out" "OK    fast  85 мс  512 КБ/с"
+check "check: no handshake"      has x "$A/out" "FAIL  nohs  нет рукопожатия"
+check "check: nothing opens"     has x "$A/out" "FAIL  dead  рукопожатие есть, сайт не открылся"
+check "check: refused config"    has x "$A/out" "FAIL  bad_one  конфиг не подошёл"
+check "check: the sum"           has x "$A/out" "Работают 1 из 4"
+check "check: not .conf skipped" hasnt x "$A/out" "readme"
+check "check: own interface"     has x "$A/ip.log" "amneziawg-go awgt0"
+check "check: no https://1.1.1.1" hasnt x "$A/curl.log" "https://1.1.1.1"
+check "check: speed IP via tunnel" has x "$A/ip.log" "ip rule add to 104.16.1.1/32 lookup 231 pref 141"
+check "check: speed pinned to it" has x "$A/curl.log" "--resolve speed.cloudflare.com:443:104.16.1.1"
+check "check: trial table untouched" hasnt x "$A/ip.log" "lookup 230"
+check "check: trial awg0 left up" exists x "$A/link-awg0"
+check "check: all removed"       missing x "$A/link-awgt0"
+check "check: table removed"     missing x "$A/route-231"
+check "check: rules as before"   equal x "$(cat "$A/rules.before")" "$(cat "$A/rules")"
+check "check: lock released"     missing x "$A/awg-check.lock"
+check "check: no key printed"    hasnt x "$A/out" "$PRIV"
+check "check: result for later"  has x "$C.result" "ok fast 85 512"
+check "check: result of a dead one" has x "$C.result" "fail bad_one"
+mkdir "$A/awg-check.lock"; awgc_sh
+check "check: one at a time"     has x "$A/out" "проверка уже идёт"
+check "check: the other's lock kept" exists x "$A/awg-check.lock"
+rmdir "$A/awg-check.lock"; rm "$C"/*.conf; awgc_sh
+check "check: empty folder"      equal x "$RC" 2
+awgc_sh "$A/nowhere"
+check "check: no folder"         has x "$A/out" "нет папки"
+mv "$A/sbin/amneziawg-go" "$A/awg.off"; awgc_sh
+check "check: not installed said" has x "$A/out" "AmneziaWG на роутере не установлен"
+mv "$A/awg.off" "$A/sbin/amneziawg-go"
+mv "$A/bin/nslookup" "$A/nslookup.off"; touch "$C/x.conf"; awgc_sh
+check "check: no DNS -> stops"   has x "$A/out" "не нашёлся адрес speed.cloudflare.com"
+check "check: no DNS -> lock released" missing x "$A/awg-check.lock"
+
+# ---------- AmneziaWG users (scripts/awg.sh use/drop/ensure): the best server first, the next, NAT for home devices ---------- [awg]
+awg_fake awg-users
+C=$A/etc/switchback/awg/check; mkdir -p "$C" "$A/ndm"
+for n in fast slow broken; do printf '[Interface]\nPrivateKey = %s\n' "$PRIV" > "$C/$n.conf"; done
+printf 'ok slow 304 300\nok fast 31 400\nfail broken\n' > "$C.result"; echo DE > "$A/loc-slow"
+cp "$A/rules" "$A/rules.before"
+awg_sh use tg 91.108.56.0/255.255.252.0 149.154.160.0/20
+check "use: exit 0"              equal x "$RC" 0
+check "use: the lowest delay first" has x "$A/out" "fast NL"
+check "use: the server noted"    has x "$A/etc/switchback/awg/awg0.cur" "fast NL"
+check "use: dotted mask as bits" has x "$A/rules" "from all to 91.108.56.0/22 lookup 230"
+check "use: every network"       has x "$A/rules" "from all to 149.154.160.0/20 lookup 230"
+check "use: probe rule gone"     hasnt x "$A/rules" "104.16.1.1"
+check "use: probe pinned"        has x "$A/curl.log" "--resolve speed.cloudflare.com:443:104.16.1.1"
+check "use: home devices forwarded" has x "$A/ip.log" "iptables -w -t filter -I FORWARD -o awg0 -j ACCEPT"
+check "use: NAT"                 has x "$A/ip.log" "iptables -w -t nat -I POSTROUTING -o awg0 -j MASQUERADE"
+check "use: MSS clamped"         has x "$A/ip.log" "-t mangle -I FORWARD -o awg0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+check "use: firewall hook"       has x "$A/ndm/104-switchback-awg0.sh" 'awg.sh" fw'
+check "use: no key printed"      hasnt x "$A/out" "$PRIV"
+awg_sh use ai:claude 160.79.104.10
+check "second user: added"       has x "$A/rules" "from all to 160.79.104.10 lookup 230"
+check "second user: first kept"  has x "$A/rules" "91.108.56.0/22"
+check "second user: not restarted" equal x "$(grep -c '^amneziawg-go' "$A/ip.log")" 1
+awg_sh drop tg
+check "drop: its networks out"   hasnt x "$A/rules" "91.108.56.0/22"
+check "drop: the other's kept"   has x "$A/rules" "160.79.104.10"
+check "drop: still up"           exists x "$A/link-awg0"
+touch "$A/nohs-fast" "$A/dead-fast"; awg_sh use ai:claude 160.79.104.10
+check "dead server: the next"    has x "$A/out" "slow DE"
+check "dead server: waits"       has x "$A/etc/switchback/awg/awg0.bad" "fast"
+check "dead server: rule back"   has x "$A/rules" "from all to 160.79.104.10 lookup 230"
+# a reboot: the interface and the rules gone, the users kept
+rm -f "$A/link-awg0" "$A/nohs-fast" "$A/dead-fast"; cp "$A/rules.before" "$A/rules"; awg_sh ensure
+check "ensure: up again"         exists x "$A/link-awg0"
+check "ensure: rules back"       has x "$A/rules" "from all to 160.79.104.10 lookup 230"
+check "ensure: the failed one still waits" has x "$A/etc/switchback/awg/awg0.cur" "slow"
+awg_sh drop ai:claude
+check "last drop: down"          missing x "$A/link-awg0"
+check "last drop: rules as before" equal x "$(cat "$A/rules.before")" "$(cat "$A/rules")"
+check "last drop: hook gone"     missing x "$A/ndm/104-switchback-awg0.sh"
+check "last drop: NAT gone"      has x "$A/ip.log" "iptables -w -t nat -D POSTROUTING -o awg0 -j MASQUERADE"
+check "last drop: users gone"    missing x "$A/etc/switchback/awg/awg0.users"
+rm -f "$A/etc/switchback/awg/awg0.bad"; touch "$A/dead-fast" "$A/dead-slow"; awg_sh use tg 10.1.0.0/16
+check "none works: exit 1"       equal x "$RC" 1
+check "none works: said"         has x "$A/out" "ни один сервер не заработал: fast slow"
+check "none works: nothing up"   missing x "$A/link-awg0"
+check "none works: user not kept" missing x "$A/etc/switchback/awg/awg0.users"
+rm -f "$A/dead-"* "$A/etc/switchback/awg/awg0.bad" "$C.result"; awg_sh use tg 10.1.0.0/16
+check "no result: the folder's configs" has x "$A/out" "broken NL"
+awg_sh use tg 10.1.2.3/40
+check "bad network: refused"     has x "$A/out" "не сеть IPv4"
+awg_sh down
+check "down: all gone"           missing x "$A/etc/switchback/awg/awg0.users"
+
+# ---------- every WireGuard tunnel dead: Telegram through AmneziaWG (lib/awg.sh, the failover), back by itself ---------- [awg]
+keenetic awgtg
+printf 'profile=custom\nmodules=vpn watchdog failover\nvpn_iface=Wireguard0\nfailover_tunnels=Wireguard0 Wireguard1\nbot_token=%s\nbot_chat=-100\n' "$TOKEN" > "$K/a"
+sb_k install --answers "$K/a"
+check "awgtg: base install"         equal x "$RC" 0
+sed -i 's/^DEAD_RUNS=.*/DEAD_RUNS=1/; s/^UP_WAIT=.*/UP_WAIT=5/' "$K/etc/switchback/failover.conf"
+FO=$K/etc/cron.1min/wg-failover; AT=$K/etc/switchback/awg.tg; FL=$K/var/wg-failover
+fo() { SB_OPT=$K SB_TEST=1 SB_PLATFORM=keenetic "$SH" "$FO" "$@" > "$K/fo.out" 2>&1; }
+awg_ready_k
+fo
+check "awgtg: healthy: AWG not touched" missing x "$K/awg.log"
+touch "$K/wg-dead-Wireguard0"; : > "$K/curl.log"; fo
+check "awgtg on: Telegram's networks" has x "$K/awg.log" "awg use tg 91.108.56.0/22"
+check "awgtg on: marked"            has x "$AT" "fast"
+check "awgtg on: told"              has x "$K/curl.log" "Telegram временно идёт через AmneziaWG (сервер fast, NL)"
+check "awgtg on: Instagram said"    has x "$K/curl.log" "Telegram идёт через AmneziaWG, Instagram сейчас не работает"
+check "awgtg on: logged"            has x "$FL/log" "Telegram through AmneziaWG"
+sb_k awg status
+check "awgtg status: up, by whom"   has x "$K/out" "AmneziaWG поднят: AmneziaWG (сервер fast, NL); через него: Telegram"
+sb_k status
+check "awgtg /status: AWG section"  has x "$K/out" "Telegram временно идёт через AmneziaWG"
+# its server stops answering: the next one; the router busy (AWG downloading): not counted
+echo '2.60 2.00 1.00 2/80 99' > "$K/loadavg"; export SB_LOADAVG=$K/loadavg; touch "$K/awg-dead"; : > "$K/awg.log"; fo
+check "awgtg busy: not counted"     hasnt x "$K/awg.log" "use"
+check "awgtg busy: logged"          has x "$K/var/log/switchback.log" "no answer while the router is busy"
+export SB_LOADAVG=$CALM; rm -f "$K/loadavg"; fo
+check "awgtg keep: the next server" has x "$AT" "slow"
+# no AWG server works any more: off, said
+touch "$K/awg-dead" "$K/awg-fail"; : > "$K/curl.log"; fo
+check "awgtg dead: off"             missing x "$AT"
+check "awgtg dead: told"            has x "$K/curl.log" "AmneziaWG перестал работать"
+rm -f "$K/awg-fail" "$K/awg-dead" "$FL/last_try"; fo
+check "awgtg: on again"             exists x "$AT"
+# a tunnel answers again: Telegram back, AWG off
+rm -f "$K/wg-dead-Wireguard0"; : > "$K/curl.log"; : > "$K/awg.log"; fo
+check "awgtg back: dropped"         has x "$K/awg.log" "awg drop tg"
+check "awgtg back: mark gone"       missing x "$AT"
+check "awgtg back: told"            has x "$K/curl.log" "Telegram вернулся на него"
+check "awgtg back: logged"          has x "$FL/log" "Telegram back from AmneziaWG"
+fo
+check "awgtg back: once"            equal x "$(grep -c drop "$K/awg.log")" 1
+# AmneziaWG not on the router: no such path, the old alarm
+awg_gone_k; rm -f "$K/awg.log" "$FL/last_try" "$FL/last_switch" "$FL/nostandby.sent"; touch "$K/wg-dead-Wireguard0"; : > "$K/curl.log"; fo
+check "awgtg none: not tried"       missing x "$K/awg.log"
+check "awgtg none: the old alarm"   has x "$K/curl.log" "Telegram и Instagram сейчас не работают"
+
+# ---------- the AI reserve's path "awg" (lib/ai.sh): between vpn and vless, the country, a busy router ---------- [awg]
+keenetic aiawg
+echo 160.79.104.10 > "$K/vpn-ip"; echo 10.0.0.5 > "$K/dns-claude.ai"; echo 10.0.0.6 > "$K/dns-chatgpt.com"
+printf 'dns-proxy\n    tls upstream 5.6.7.8 sni dns.claude.example domain claude.ai\n!\n' > "$K/rc.extra"
+printf 'profile=custom\nmodules=dns\ndns_claude=y\ndns_claude_ip=5.6.7.8\ndns_claude_sni=dns.claude.example\nai_reserve=y\n' > "$K/a"
+sb_k install --answers "$K/a"
+AI=$K/var/ai-path; J=$K/etc/cron.1min/ai-path
+check "aiawg: base"                 equal x "$(cat "$AI/cur.claude")" dns
+sb_k ai via awg 2
+check "aiawg: not ready: said"      has x "$K/out" "не настроен"
+awg_ready_k; : > "$K/ndmc.log"; sb_k ai via awg 2
+check "aiawg: exit 0"               equal x "$RC" 0
+check "aiawg: Claude on awg"        equal x "$(cat "$AI/cur.claude")" awg
+check "aiawg: tested through it"    has x "$K/awg.log" "awg use ai-test 160.79.104.10"
+check "aiawg: the group's addresses" has x "$K/awg.log" "awg use ai:claude 160.79.104.10"
+check "aiawg: the test user dropped" has x "$K/awg.log" "awg drop ai-test"
+check "aiawg: names pinned"         has x "$K/ndmc.log" "ip host claude.ai 160.79.104.10"
+check "aiawg: country noted"        has x "$AI/loc.claude" "NL"
+sb_k ai status
+check "aiawg: /ai shows the server" has x "$K/out" "Claude: AmneziaWG (сервер fast, NL)"
+# the router busy (AWG downloading): the site slow by awg is not counted as dead
+touch "$K/node-dead-160.79.104.10" "$K/node-dead-10.0.0.5"; echo '2.70 2.00 1.00 2/80 99' > "$K/loadavg"
+SB_OPT=$K SB_TEST=1 SB_PLATFORM=keenetic SB_LOADAVG=$K/loadavg "$SH" "$J" > /dev/null 2>&1
+check "aiawg busy: not counted"     missing x "$AI/bad.claude"
+check "aiawg busy: logged"          has x "$AI/log" "does not open by awg while the router is busy"
+rm -f "$K/node-dead-"* "$K/loadavg"; : > "$K/awg.log"; sb_k ai off
+check "aiawg off: Claude out of AWG" has x "$K/awg.log" "awg drop ai:claude"
+check "aiawg off: ChatGPT too"      has x "$K/awg.log" "awg drop ai:gpt"
+check "aiawg: users gone"           missing x "$K/etc/switchback/awg/awg0.users"
+awg_gone_k
+
+# ---------- the AmneziaWG programs: install/update put the router's ones (sums checked), uninstall takes them ---------- [awg]
+keenetic awgbin
+S=$K/src; mkdir -p "$S"; cp -r "$SRC/install.sh" "$SRC/uninstall.sh" "$SRC/lib" "$SRC/platforms" "$SRC/lists" "$SRC/scripts" "$S/"
+awg_put() { for a in mipsle mips; do mkdir -p "$S/awg/$a"; for p in amneziawg-go awgset; do printf '#!/bin/sh\necho %s-%s-%s\n' $a $p "$1" > "$S/awg/$a/$p"; done; done; }
+awg_sums() { (cd "$S/awg" && sha256sum */amneziawg-go */awgset) | sed 's/ \*/  /' > "$S/lib/awg.sha256"; }
+printf '\177ELF\001\001\001' > "$K/elf-le"; printf '\177ELF\001\002\001' > "$K/elf-be"
+sbs() { SB_OPT=$K SB_TEST=1 SB_PLATFORM=keenetic SB_T_UNAME=${UN:-mips} SB_T_ELF=${ELF:-$K/elf-le} "$SH" "$S/install.sh" "$@" > "$K/out" 2>&1; RC=$?; }
+printf 'profile=custom\nmodules=vpn\nvpn_iface=Wireguard0\n' > "$K/a"
+sbs install --answers "$K/a"; sbs status
+check "awgbin: no programs: said"   has x "$K/out" "AmneziaWG выключен: программы amneziawg-go, awgset не установлены"
+awg_put v1; awg_sums
+sbs install --answers "$K/a"
+check "awgbin: exit 0"              equal x "$RC" 0
+check "awgbin: the router's CPU"    has x "$K/sbin/amneziawg-go" "mipsle-amneziawg-go-v1"
+check "awgbin: both"                has x "$K/sbin/awgset" "mipsle-awgset-v1"
+check "awgbin: runnable"            test -x "$K/sbin/awgset"
+check "awgbin: said"                has x "$K/out" "программы AmneziaWG поставлены (mipsle, суммы сверены)"
+check "awgbin: journal"             has x "$K/etc/switchback/state" "awgbin"
+sbs status
+check "awgbin: status not 'off'"    hasnt x "$K/out" "программы amneziawg-go, awgset не установлены"
+# the same programs again: nothing to do; a big-endian MIPS: its own
+awg_put v1; sbs update
+check "awgbin update: the same"     has x "$K/out" "программы AmneziaWG: уже эти"
+awg_put v2; awg_sums; ELF=$K/elf-be sbs update
+check "awgbin update: big-endian"   has x "$K/sbin/amneziawg-go" "mips-amneziawg-go-v2"
+check "awgbin update: once in journal" equal x "$(grep -cx awgbin "$K/etc/switchback/state")" 1
+# a program that is not the one built (sum differs): not put, said, AWG stays as it was
+awg_put v2; echo 'echo evil' >> "$S/awg/mipsle/awgset"; sbs update
+check "awgbin bad sum: exit 0"      equal x "$RC" 0
+check "awgbin bad sum: said"        has x "$K/out" "awgset (mipsle) не совпала с контрольной суммой"
+check "awgbin bad sum: not put"     hasnt x "$K/sbin/awgset" "evil"
+# no awg folder (the copy on the router, an old tar): the programs stay
+rm -rf "$S/awg"; sbs update
+check "awgbin no folder: kept"      exists x "$K/sbin/amneziawg-go"
+check "awgbin no folder: quiet"     hasnt x "$K/out" "AmneziaWG"
+# a CPU without programs
+rm -f "$K/sbin/amneziawg-go" "$K/sbin/awgset"; UN=x86_64 sbs status
+check "awgbin other CPU: said"      has x "$K/out" "для процессора этого роутера (x86_64) программ нет"
+# uninstall: the tunnel down, the programs gone
+awg_put v2; awg_sums; sbs update; awg_ready_k; touch "$K/etc/switchback/awg.tg"
+printf 'uninstall_confirm=y\n' > "$K/u"; sbs uninstall --answers "$K/u"
+check "awgbin uninstall: tunnel down" has x "$K/awg.log" "awg down"
+check "awgbin uninstall: said"      has x "$K/out" "туннель AmneziaWG убран, программы amneziawg-go и awgset удалены"
+check "awgbin uninstall: programs gone" missing x "$K/sbin/amneziawg-go"
+check "awgbin uninstall: awgset too" missing x "$K/sbin/awgset"
+check "awgbin uninstall: mark gone" missing x "$K/etc/switchback/awg.tg"
+awg_gone_k
+# programs put by hand (before 0.7.8, no "awgbin"): the tunnel goes all the same, the programs are not ours
+keenetic awghand
+printf 'profile=custom\nmodules=vpn\nvpn_iface=Wireguard0\n' > "$K/a"; sb_k install --answers "$K/a"
+awg_ready_k; printf 'uninstall_confirm=y\n' > "$K/u"; sb_k uninstall --answers "$K/u"
+check "awghand uninstall: tunnel down" has x "$K/awg.log" "awg down"
+check "awghand uninstall: programs not ours" exists x "$K/sbin/amneziawg-go"
+awg_gone_k
 
 # ========== the result ==========
 echo ""

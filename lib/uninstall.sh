@@ -18,6 +18,7 @@ do_uninstall() {
     undo_entry "$line"
   done
   [ "$DRY" = 1 ] || rm -f "$SB_DIR/tune.running"    # tune's "busy" mark (lib/tune.sh)
+  grep -qx awgbin "$STATE" || awg_down_all          # programs put by hand (before 0.7.8): their tunnel goes all the same
   pf_save && ok "настройки роутера сохранены"
   pf_zapret_installed && pf_zapret_restart
   [ "$DRY" = 1 ] || mv "$STATE" "$STATE.undone.$(date +%Y%m%d%H%M)"

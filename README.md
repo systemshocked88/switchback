@@ -203,6 +203,10 @@ sh install.sh
   резерва (`ai via vless`); Telegram, Instagram и сайты через VPN уходят в VLESS, только когда не работает ни один
   туннель WireGuard, и сами возвращаются. С роутера: `sh install.sh vless set --conf ФАЙЛ`, `vless status`,
   `vless sub check`, `vless off`. Ключи не попадают ни на экран, ни в журналы, ни в отчёт.
+- **AmneziaWG (Keenetic):** запасной путь для лёгких сервисов. Пришлите боту конфиги AmneziaWG (.conf или .zip) —
+  роутер проверит каждый (`/awg` — проверить снова). Telegram уходит в AmneziaWG, когда не работает ни один туннель
+  WireGuard, и сам возвращается; для Claude и ChatGPT это путь резерва `awg` (между VPN и VLESS). Программы
+  `amneziawg-go` и `awgset` ставятся с установщиком (со сверкой SHA-256). Состояние: `sh install.sh awg status`.
 - **WireGuard из файла:** `sh install.sh wg-import --conf vpn.conf` создаёт подключение только для выбранных
   адресов; ключи не попадают ни на экран, ни в журналы. `--standby` — добавить выключенным (запасной для автосмены).
 - **Много серверов сразу (Keenetic):** пришлите боту архивы .zip или файлы .conf с серверами WireGuard и нажмите

@@ -5,7 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-	_ "embed"
+	"embed"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +26,13 @@ import (
 //
 //go:embed installer/switchback.tar.gz
 var installerTar []byte
+
+// The AmneziaWG programs, one archive per router CPU (installer/awg/switchback-awg-ARCH.tar.gz, made by
+// tools/awgbuild/build.sh; inside: awg/ARCH/...). The whole folder is embedded so the program still builds
+// without them (then AWG stays off on the router).
+//
+//go:embed installer
+var installerFS embed.FS
 
 // Where the installer is unpacked on the router (RAM disk: gone after a reboot).
 const defaultRemoteDir = "/tmp/switchback"
@@ -216,7 +223,55 @@ func uploadInstaller(c *ssh.Client, dir string, onLine func(string)) error {
 	if code != 0 {
 		return fmt.Errorf("не удалось распаковать установщик на роутере (код %d)", code)
 	}
+	uploadAWG(c, dir, onLine)
 	return nil
+}
+
+// uploadAWG puts the AmneziaWG programs for the router's CPU next to install.sh (awg/ARCH/), where install and
+// update take them from (lib/awg.sh awg_bins: checked against lib/awg.sha256). Not fatal: without them AWG is off.
+func uploadAWG(c *ssh.Client, dir string, onLine func(string)) {
+	var out []string
+	// the same test as lib/awg.sh awg_arch: uname, and for "mips" the byte order of the router's own shell (busybox od: no -j/-N)
+	if _, err := runStream(c, `uname -m; dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null | tr '\001\002' lb; echo`, nil, func(l string) { out = append(out, l) }); err != nil {
+		return
+	}
+	arch := routerArch(out)
+	if arch == "" {
+		return
+	}
+	data, err := installerFS.ReadFile("installer/awg/switchback-awg-" + arch + ".tar.gz")
+	if err != nil {
+		return // built without them (tools/awgbuild/build.sh not run)
+	}
+	if code, err := runStream(c, "tar xzf - -C "+shellQuote(dir), bytes.NewReader(data), func(string) {}); err != nil || code != 0 {
+		onLine("программы AmneziaWG не удалось передать на роутер: AmneziaWG останется выключен")
+	}
+}
+
+// routerArch: "uname -m" and the ELF byte order of /bin/sh ("l" little, "b" big) -> mipsle|mips|arm|arm64, or "".
+func routerArch(out []string) string {
+	if len(out) == 0 {
+		return ""
+	}
+	m := strings.TrimSpace(out[0])
+	switch {
+	case m == "aarch64" || m == "arm64":
+		return "arm64"
+	case m == "arm" || strings.HasPrefix(m, "armv"):
+		return "arm"
+	case strings.HasPrefix(m, "mips64"):
+		return ""
+	case m == "mipsel" || m == "mipsle":
+		return "mipsle"
+	case strings.HasPrefix(m, "mips") && len(out) > 1:
+		switch strings.TrimSpace(out[1]) {
+		case "l":
+			return "mipsle"
+		case "b":
+			return "mips"
+		}
+	}
+	return ""
 }
 
 // ---------- installer output ----------

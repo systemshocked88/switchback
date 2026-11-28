@@ -22,8 +22,11 @@ free_pct() {
 }
 EOF
   notify_func
+  once_func
   cat <<'EOF'
 
+# one run at a time (a message waits for Telegram up to 20 s; once: a dead run's lock is taken at once)
+once "$V/sb-heal.lock" || exit 0
 # after a reboot: give the services 3 minutes, then report once (until 30 minutes, if nothing answers)
 if [ ! -f "$F" ]; then
   if [ "$up" -lt 1800 ]; then
