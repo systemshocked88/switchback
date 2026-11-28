@@ -34,7 +34,7 @@
 #
 # Supported: Keenetic / Netcraze (KeeneticOS + Entware), OpenWrt (opkg or apk).
 
-VERSION=0.7.8
+VERSION=0.7.9
 SB_SRC=$(cd "$(dirname "$0")" && pwd)
 OPT=${SB_OPT:-/opt}                       # overridable for tests only
 export PATH=$OPT/sbin:$OPT/bin:/usr/sbin:/usr/bin:/sbin:/bin
